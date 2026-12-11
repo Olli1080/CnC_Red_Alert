@@ -44,8 +44,54 @@ Fix: `#pragma pack(push,1)`/`pop` around both + `static_assert(sizeof(Shape_Type
 `WIN32LIB/INCLUDE/IFF.H` (+ `WIN32LIB/IFF/IFF.H`): `struct { char Method; char pad; long Size; short Skip; }` is the 8-byte header in front of every compressed block (`.CPS`, loaded via `Load_Uncompress`/`Uncompress_Data`). Unpacked it is 12 bytes with `Size` at +4 instead of +2, so the "uncompressed size", skip count and the in-place source position were all wrong; `LCW_Uncompress` crashed in `Init_Color_Remaps` -> `Load_Picture("PALETTE.CPS")`. Fix: pack + `static_assert(sizeof == 8)`. After the fix `PALETTE.CPS` decodes **bit-identically** to an independent Python reference decoder (only the last byte differs: harmless in-place overlap with the end marker).
 
 ---
+## WIN32LIB on-disk struct audit — CLOSED (2026-12-11)
+
+Proactive sweep of every WIN32LIB disk-read path (the backlog item, pitfalls #25).
+**Result: no unfixed packing bugs remain.** Every live on-disk struct is now either
+explicitly `pack(1)`-pinned with a `static_assert`, or provably pack-independent
+(all members <= 2 bytes, so no padding under MSVC default, `/zp1` or `/zp2`).
+
+Method: grep all `Read_File`/`Read_Iff_Chunk`/`Load_Data` sites in WIN32LIB
+(excluding OLD/SRCDEBUG/EXAMPLE) for struct or `sizeof` arguments, then classify each
+struct by its widest member.
+
+| Disk path | Struct | Verdict |
+|---|---|---|
+| `.AUD` header (`SOUNDIO.CPP:848`, live via `Load_Sample` in ENDING.CPP) | `AUDHeaderType` | Fixed earlier — `pack(1)`, 12 bytes (AUDIO.H:51) |
+| `.CPS` compressed blocks (`LOAD.CPP`) | `CompHeaderType` | Fixed — instance 4 above (`pack(1)` + `static_assert(==8)`) |
+| `.SHP` shapes | `Shape_Type` / `ShapeBlock_Type` | Fixed — instance 3 above (26 / 2 bytes) |
+| ILBM `BMHD` chunk (`LOADPICT.CPP:371`, live via `Load_Picture`: PROLOG/TITLE/PALETTE.CPS, EGOS slides) | `BitMapHeader_Type` | Safe — all members <= 2 bytes -> 20 bytes under any packing; **new `static_assert(==20)`** |
+| Icon-set `SINF` chunk (`ICONSET.CPP:151`) | anon 4x `char` | Safe — 4 bytes, padding impossible |
+| IFF form/chunk IDs, font size prefix, CMAP/BODY bodies | — | Safe — 4-byte literals or raw byte blobs, no typed structs |
+| Fonts (`LOADFONT.CPP`) | — | Safe — 2-byte size + raw blob; layout offsets live inside the .pcf data |
+| Palettes (`LOADPAL.CPP`) | — | Safe — `Load_Data(..., 768/2048)` byte blob |
+| WSA (`WSA.CPP`) | `WSA_FileHeaderType` + `SysAnimHeaderType` | Fixed earlier — `static_assert(==22)` + `WSA_HEADER_GROWTH` covers the in-memory pointer growth (pitfalls #25) |
+| `IControl_Type` (`TILE.H`/`COMPAT.H`) | in-memory overlay only | Safe — never read from disk (`Load_Icon_Set` builds it; icon sets are IFF, read field-by-field via `Read_Iff_Chunk`). Both live definitions (TILE.H:74, COMPAT.H:155; TILE.H:59 is `#if(0)` dead) are field-identical; 40 bytes under default *and* `/zp2` |
+| `_SOS_COMPRESS_INFO` (`SOSCOMP.H`) | in-memory | Fixed earlier — `pack(8)` + `static_assert(==72)` (the "all effects silent" ODR bug) |
+| `_SOS_COMPRESS_HEADER` (`SOSCOMP.H:74`) | dead type — no users anywhere | 12 bytes under any packing anyway |
+| `Write_LBM_File` / `LocalHeader` (`WRITELBM.CPP`) | dead — no callers | n/a |
+| `KeyFrameHeaderType` (`CODE/2KEYFRAM.CPP:57`, on the audit list; on-disk overlay on animation data, `sizeof` used in frame-offset arithmetic) | | Safe — 7x 2-byte members -> 14 bytes under any packing; **new `static_assert(==14)`** |
+
+Network packets remain out of scope (WOL excluded from the port).
+
+**The "/zp2" premise was wrong.** The backlog and the old pitfalls #25 lesson said
+WIN32LIB was built with "Watcom's default 2-byte packing (`/zp2`)". The verified
+layouts require **`/zp1`**: `Shape_Type` is 26 bytes on disk, but under `/zp2` (or
+MSVC default) `Width` pads to offset 4 -> 28 bytes; the WSA header size came out 43
+under `/zp1` and 44 under `/zp2` (one byte short — pitfalls #25 records the failed
+attempt). `WIN32LIB/PROJECT.CFG:18` (the only visible config) carries no `/zp` flag,
+so how the shipped build byte-packed those TUs is not visible in the repo (makefile
+variant, environment flag, or a Watcom default different from assumed). Trust the
+verified layouts, not makefile archaeology; `WWFLAT32/PROJECT.CFG` does state `/zp1`
+explicitly, consistent with CODE/MAKEFILE.
+
+**Why WIN32LIB's CMake correctly sets no global pack flag:** see the top of this doc —
+global `/Zp1` would corrupt the OS/DirectX headers. The per-struct approach above is
+the same one that fixed instances 1-4.
+
+---
 ## Audit method - find every struct that needs packing
-**Still to audit proactively** (four instances found so far, each one only after it crashed): `IControl_Type` (icon sets), font headers (`FONT.H`), `.WSA`, `KeyFrameHeaderType` (`2KEYFRAM`), `.AUD` headers (done), save-game structs, network packets.
+**Audit status (2026-12-11): CLOSED** — every item on the old proactive list is done: `IControl_Type` (in-memory overlay, never on disk), font headers (blob-based), `.WSA` (fixed earlier), `KeyFrameHeaderType` (pack-independent, now pinned), `.AUD` (fixed), save-game structs (index-based — [save_game_persistence.md](save_game_persistence.md)); network packets out of scope (WOL excluded). Full results in the WIN32LIB section above. The four instances below were each found only after crashing — the audit is what prevents the next one.
 1. `grep -rnE "(Read|Get|Write|Put|fread|fwrite)\s*\([^;]*sizeof" CODE WIN32LIB --include=*.CPP --include=*.H` - structs passed to file/stream I/O with `sizeof`.
 2. `grep -rn "typedef struct" WIN32LIB/INCLUDE/*.H CODE/*.H` in format-related headers: `SHAPE.H` (.SHP), `MIXFILE.H`, `ICONCACH.H`/`TILE` (`IControl_Type`, `.TMP` icon sets), `FONT.H` (`.FNT`), `WSA.H` (`.WSA` animation headers), `AUDIO.H` (`AUDHeaderType` - already packed), `CODE/2KEYFRAM.CPP`/`2KEYFRAM.H` (`KeyFrameHeaderType`), `CODE/CDATA`/`SAVELOAD.CPP` (save games; also contain pointers - see [x64_porting_pitfalls.md](x64_porting_pitfalls.md) #1), `CODE/EVENT.H`/`PACKET`-style network structs (multiplayer; out of scope for now).
 3. For each: find the real on-disk size (from the original tools in `TOOLS/`, the ASM that read it, or the field-by-field comment), then `#pragma pack(push,1)`/`pop` + `static_assert(sizeof(T) == N, ...)`. The `static_assert` is what makes the next agent's life easy - a wrong size becomes a compile error instead of a runtime crash three call layers away.

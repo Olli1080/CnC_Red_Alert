@@ -55,6 +55,11 @@ typedef struct {
 	unsigned short largest_frame_size;
 	short				flags;
 } KeyFrameHeaderType;
+// On-disk overlay on the animation data buffer: sizeof() is used for frame-offset
+// arithmetic (see Add_Long_To_Pointer below), so a layout drift silently shifts every
+// frame. All members are 2 bytes, so the layout is 14 bytes under any packing
+// (default, /zp1, /zp2) - pin it so a future 4-byte member becomes a compile error.
+static_assert(sizeof(KeyFrameHeaderType) == 14, "KeyFrameHeaderType is a 14-byte on-disk overlay; keep all members 2 bytes");
 
 #define	INITIAL_BIG_SHAPE_BUFFER_SIZE	8000000
 #define	THEATER_BIG_SHAPE_BUFFER_SIZE 4000000

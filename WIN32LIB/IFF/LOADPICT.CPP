@@ -98,6 +98,12 @@ typedef struct {
 	short	PageWidth, 					// Source 'page' size in pixels.
 			PageHeight;
 } BitMapHeader_Type;
+// Read straight off disk (Read_Iff_Chunk below, ILBM BMHD chunk = 20 bytes). All
+// members are <= 2 bytes, so the layout is identical under MSVC default, /zp1 and
+// /zp2 (no padding possible) - pin it so a future wider member becomes a compile
+// error instead of a misaligned BMHD parse. See
+// Agent/knowledge_base/pragma_pack_leak_odr.md.
+static_assert(sizeof(BitMapHeader_Type) == 20, "BMHD chunk is 20 bytes on disk; keep all members <= 2 bytes");
 
 /*=========================================================================*/
 /* The following PRIVATE functions are in this file:                       */
