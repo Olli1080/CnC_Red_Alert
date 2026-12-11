@@ -1888,6 +1888,12 @@ void TriggerTypeClass::Read_INI(CCINIClass & ini)
 	if (NewINIFormat < 2) {
 		/*
 		**	Fix up the self-referential trigger pointers.
+		**
+		**	x64 port WARNING: the Raw() values were parked here by TActionClass::Read_INI
+		**	(TACTION.CPP) as truncated 8-byte strdup pointers, so (char*)Raw() is invalid
+		**	and From_Name/free below would fault. Old-ini-format (NewINIFormat < 2) only;
+		**	modern scenarios never enter this block. See
+		**	Agent/knowledge_base/save_game_persistence.md.
 		*/
 		for (int trig_index = 0; trig_index < TriggerTypes.Count(); trig_index++) {
 			TriggerTypeClass * trigger = TriggerTypes.Ptr(trig_index);

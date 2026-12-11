@@ -263,6 +263,13 @@ void TActionClass::Read_INI(void)
 			/*
 			**	Since triggers refer to other triggers, only record a copy of the trigger text
 			**	name. This will be fixed up later.
+			**
+			**	x64 port WARNING: old-ini-format (NewINIFormat < 2) path only. strdup's
+			**	8-byte pointer is truncated into CCPtr's 4-byte ID slot, so the fix-up in
+			**	TRIGTYPE.CPP reconstructs an invalid pointer (and frees it). Modern scenarios
+			**	(format >= 2) take the default: case above and store a trigger ID via atoi -
+			**	safe. Unreachable with the Remastered data. See
+			**	Agent/knowledge_base/save_game_persistence.md before "fixing" this.
 			*/
 			Trigger.Set_Raw((long)strdup(strtok(NULL, ",")));
 
