@@ -168,6 +168,42 @@ owner-verified mission 1**, so the theater-branch risk flagged above is moot.
 - **Map bounds**: `[Map] X=43 Y=44 Width=50 Height=42` — inside the 128×128-cell world
   (`MAP_CELL_W/H`, `DEFINES.H:497`); same parser as M1's 49/45/30/36.
 
+### Medic (MEDI) deep-dive (2026-12-12, point-3 follow-up) — fully verified, no landmine
+The medic is the only object class mission 1 never spawned, so its whole path got a
+dedicated pass. **Verdict: data, types, shape and code are all present and x64-safe.**
+
+- **The game-rules file exists.** `RuleINI.Load(CCFileClass("RULES.INI"), false)`
+  (`INIT.CPP:278`) is *optional*, and an early CRC scan wrongly reported it missing —
+  the scan's nested-MIX test only accepted `Second==2` and skipped `LOCAL.MIX`
+  (`Second==3`, digest+encrypted index). **RULES.INI (59 867 bytes) is present**, nested
+  in `LOCAL.MIX` = `REDALERT.MIX[1]`. It drives `RulesClass::Objects` (`RULES.CPP:972`),
+  which fills every weapon/infantry/unit stat — so combat and healing are fully configured.
+- **Heal data** (extracted from the owner's RULES.INI): `[MEDI] Primary=Heal,
+  Strength=80, Sight=3, Speed=4, Owner=allies, Cost=800`; `[Heal] Damage=-50, ROF=80,
+  Range=1.83, Projectile=Invisible, Speed=100, Warhead=Organic, Report=HEAL2`. Negative
+  `Damage` is the heal. `[E1] Primary=M1Carbine`, `[JEEP] Primary=M60mg` confirm normal
+  combat stats load too; `[TRUK]` is unarmed (the M2 convoy truck).
+- **All referenced types are instantiated in code**: `"Heal"` weapon (`RULES.CPP:683`),
+  `"Organic"` warhead (`RULES.CPP:645`), `"Invisible"` bullet (`BULLET.CPP:170`),
+  `INFANTRY_MEDIC`/`"MEDI"` (`IDATA.CPP:549`, registered `:1032`).
+- **Heal code path is x64-safe** (all int/enum/pointer, no packing/truncation/literal):
+  `What_Action` returns `ACTION_HEAL` when `Combat_Damage() < 0` over an allied infantry
+  below `ConditionGreen` (`INFANTRY.CPP:2787-2797`); `Active_Click_With` maps
+  `ACTION_HEAL→ACTION_ATTACK` (`:2981`); `Firing_AI` drops the target once
+  `Health_Ratio() >= ConditionGreen` (`:3572`); then `Fire_At` launches the Invisible
+  bullet → `Take_Damage(-50, WARHEAD_ORGANIC)` heals. `WeaponTypeClass::Attack` is a plain
+  `int` (`WEAPON.H:123`) read via `Get_Int` (`WEAPON.CPP:209`) — 32-bit on both Watcom and
+  MSVC-x64, `-50` stored verbatim. The medic-specific threat-scan case is commented out
+  (`TECHNO.CPP:2103`) and the pip hack is a plain enum assign (`TECHNO.CPP:5394`).
+- **Shape**: `MEDI.SHP` present in nested `HIRES.MIX` (24 833 bytes), same `.SHP`
+  format family as the E1/E2/JEEP shapes M1 already rendered; the loader is the generic,
+  owner-verified path. The medic is `is_theater=false`, so it loads `MEDI.SHP` unsuffixed.
+- **Mission 2 places exactly one medic** (`42=Greece,MEDI,256,6232,1,Guard,…`) — a static
+  guard, not a team reinforcement.
+- **Audio** (playtest-only): `Report=HEAL2` → `VOC_HEAL`/`"HEAL2"` (`AUDIO.CPP:120`) and
+  the medic voice lines `MRESPON1/MYESSIR1/MAFFIRM1/MMOVOUT1` (`AUDIO.CPP:194-197`) ride
+  the sound system fixed in #26; audibility is a playtest item, not a crash risk.
+
 ### Residual risk — now playtest-only
 The data-driven unknowns listed here earlier are resolved: mission 2's theater, objects,
 triggers and map are all known and statically clean. What remains unverified is runtime
@@ -181,9 +217,12 @@ owner's playtest will cover. The watch list below is reduced accordingly.
 2. ~~**Theater**~~ **Resolved statically**: mission 2 is SNOW, the same theater as the
    verified mission 1 — no new theater risk. (If anything looks wrong visually, it is a
    regression, not a new path.)
-3. **New object: the medic (MEDI)** — the only object class mission 1 never spawned
-   (`SCG02EA` has medics in places). Watch its spawn, shape and healing behavior.
-   Everything else M2 spawns was already on the map in M1.
+3. **New object: the medic (MEDI)** — the only object class mission 1 never spawned.
+   `SCG02EA` places **exactly one** medic (`42=Greece,MEDI,…,Guard`), statically as a
+   guard unit (no team spawns one). Fully pre-verified statically (see the medic
+   deep-dive below): data, types, shape and the whole heal code path are present and
+   x64-safe. Watch only whether it renders/heals/voices correctly in play. Everything
+   else M2 spawns was already on the map in M1.
 4. **Convoy win condition**: the `trks` TRUK team must be able to leave the map for the
    `win` (`LEAVES_MAP`) trigger to fire; also the `amcv` MCV team + `Action=MCV` start
    movie (stubbed). If the mission can't be won, check this first.
