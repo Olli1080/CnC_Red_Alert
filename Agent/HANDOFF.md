@@ -1,6 +1,6 @@
 # HANDOFF - read this first
 
-*Last updated 2026-11-10 (sound effects fixed, #26). If anything here disagrees with the code, trust the code and fix this file.*
+*Last updated 2026-12-11 (save/load determinism root-caused - see knowledge_base/save_load_determinism.md). If anything here disagrees with the code, trust the code and fix this file.*
 
 ## 1. Where the project stands (one paragraph)
 This repo is EA's 2025 GPL release of Red Alert (1996, Watcom/TASM, 32-bit). It is being **modernized to build with CMake + vcpkg on MSVC 2026, x64 only** (see [plans_wip/modernization_cmake_vcpkg.md](plans_wip/modernization_cmake_vcpkg.md)). `win32lib.lib`, `redalert_code.lib` and **`redalert.exe` build with 0 errors and 0 unresolved externals** (all ~66 remaining `.ASM` files were rewritten in C++; no assembler dependency). Run against the owner's own game data with `scripts/runtest.ps1`, the game is now **playable from the main menu through the first mission**: menu with working mouse -> Start New Game (Allies) -> mission 1 (map, units, sidebar, correct colours, music, scroll speed all confirmed by the owner) -> mission end -> score screen -> campaign map animation (confirmed 2026-11-07). **Sound effects now work** (owner heard the self-test effects, 2026-11-10; the cause was a struct-size mismatch between two translation units, pitfalls #26) - in-mission behaviour (many simultaneous sounds, fading, speech/EVA) still needs the owner's ear. **Open, in priority order:** (1) movies are skipped (`VQASTUB.CPP`) - options and the owner's preferred route in [plans_wip/movies.md](plans_wip/movies.md); (2) mission 2 and later, save/load, skirmish, EVA speech are unverified.
@@ -17,7 +17,7 @@ This repo is EA's 2025 GPL release of Red Alert (1996, Watcom/TASM, 32-bit). It 
 | Music | works (real SOS IMA-ADPCM decoder, #22; verified by ear) |
 | **Sound effects** | **work** (fixed 2026-11-10, #26: `SoundVolume` was 0 because `_SOS_COMPRESS_INFO` had no explicit pack -> two `LockedData` layouts; the effects went to DirectSound at -10000 dB). Verified by a startup self-test + the owner hearing the first effects; **not yet verified in a running mission** (mixing of many sounds, fades, `Sample_Copy` for other compression types). 31 of 164 `VOC_*` files do not exist in the owner's data (Aftermath/Counterstrike-only voices, `MINELAY1.V03`, `VEHIC1.V03`) - expected silence |
 | Movies (intro, briefings, cutscenes) | skipped: `CODE/VQASTUB.CPP` stubs `VQA_*`. The owner's data has only 2 classic VQAs; everything else is Remastered Bink 2 - see [plans_wip/movies.md](plans_wip/movies.md) |
-| Mission 2+, save/load, skirmish/multiplayer, speech/EVA, alt-tab/device loss | unverified. WOL/modem multiplayer is excluded |
+| Mission 2+, save/load, skirmish/multiplayer, speech/EVA, alt-tab/device loss | unverified. WOL/modem multiplayer is excluded. **Save/load round-trip mechanism verified bit-exact** via the headless self-test (object/cell/misc restore is perfect); the post-load simulation divergence is root-caused to original `Map.Overpass()` sync-RNG consumption (one draw per gold/gems cell, 60 on SCG01EA) — **faithful original behavior, not a port bug**. See [knowledge_base/save_load_determinism.md](knowledge_base/save_load_determinism.md). Full menu-driven save/load flow (and mission 2+) still unverified |
 | Presenter draw path | runs and is correct (displayed indices matched an independent decode exactly) |
 
 **The two insights that will save you the most time:**
@@ -65,7 +65,7 @@ Sound effects: commit after `8efae94` (SOSCOMP.H pack fix + docs, #26). Docs-onl
 |---|---|
 | What each module does | [project_state/](project_state/summary.md) |
 | Build/run/debug how-to | [knowledge_base/debugging_and_runtime_testing.md](knowledge_base/debugging_and_runtime_testing.md), `scripts/runtest.ps1` |
-| Bug classes found so far (triage checklist, #0-#26) | [knowledge_base/x64_porting_pitfalls.md](knowledge_base/x64_porting_pitfalls.md) |
+| Bug classes found so far (triage checklist, #0-#27) | [knowledge_base/x64_porting_pitfalls.md](knowledge_base/x64_porting_pitfalls.md) |
 | The struct-packing saga | [knowledge_base/pragma_pack_leak_odr.md](knowledge_base/pragma_pack_leak_odr.md) |
 | Active work plan (next steps) | [plans_wip/boot_to_main_menu.md](plans_wip/boot_to_main_menu.md) |
 | Movies: options, owner's AV1 idea, data facts | [plans_wip/movies.md](plans_wip/movies.md) |
