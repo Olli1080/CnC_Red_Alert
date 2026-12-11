@@ -171,7 +171,7 @@ int LZWStraw::Get(void * destbuf, int slen)
 			BlockHeader.UncompCount = (unsigned short)Straw::Get(Buffer, BlockSize);
 			if (BlockHeader.UncompCount == 0) break;
 			int len = sizeof (Buffer2) - sizeof (BlockHeader);
-			char *dictionary = new char [64*1024];
+			char *dictionary = new char [LZO1X_MEM_COMPRESS];
 			lzo1x_1_compress (Buffer, BlockHeader.UncompCount, &Buffer2[sizeof(BlockHeader)], &BlockHeader.CompCount, dictionary);
 			delete [] dictionary;
 			memmove(Buffer2, &BlockHeader, sizeof(BlockHeader));

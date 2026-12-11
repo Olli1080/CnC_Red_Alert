@@ -40,6 +40,13 @@
 
 #include "lzoconf.h"
 
+// Work memory for lzo1x_1_compress: a hash table of 16384 *pointers* (same definition as LZO1X.H).
+// 64 KB was only enough for 32-bit pointers; with 8-byte pointers the compressor ran past the end of
+// a hard-coded 64 KB block (crash in Save_Game, pitfalls #27).
+#ifndef LZO1X_MEM_COMPRESS
+#define LZO1X_MEM_COMPRESS      ((lzo_uint) (16384L * sizeof(lzo_byte *)))
+#endif
+
 int lzo1x_1_compress ( 	const lzo_byte *in ,
 								lzo_uint  in_len,
                          lzo_byte *out,
