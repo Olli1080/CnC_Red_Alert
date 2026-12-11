@@ -1,8 +1,8 @@
 # Save / on-disk struct audit (pointer-size + packing bug class)
 
-Status: **done** (2026-12-11) — audit complete, findings recorded in
-[../knowledge_base/save_game_persistence.md](../knowledge_base/save_game_persistence.md),
-trigger sites flagged in-place; awaiting commit. Follows the save/load determinism
+Status: **done** (2026-12-11, committed as `e4e756e`) — audit complete, findings
+recorded in [../knowledge_base/save_game_persistence.md](../knowledge_base/save_game_persistence.md),
+trigger sites flagged in-place. Follows the save/load determinism
 investigation ([../knowledge_base/save_load_determinism.md](../knowledge_base/save_load_determinism.md)),
 which proved the mission-1 save/load round-trip bit-exact but left the rest of this
 bug class unaudited.
