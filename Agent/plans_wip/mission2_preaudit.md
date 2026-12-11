@@ -49,9 +49,9 @@ mission 1 never fired, and the campaign-map -> next-mission transition.
 
 **Bottom line: the mission-2 risk surface is small and mostly verified. No
 bug-class landmine found in the transition / theater / state-reset paths. The
-residual risk is data-driven (mission 2's specific triggers/objects/theater) and
-cannot be fully defused statically without the scenario data — which the MIX
-encryption now blocks (below).**
+residual risk is data-driven (mission 2's specific triggers/objects/theater);
+its scenario INI is extractable (the MIX *data* is plaintext, only the index is
+encrypted), so it can be read statically once identified — see below.**
 
 ### What was audited (static, no run)
 - **Theater init — LOW risk.** Only ~7 theater branches exist: `CELL.CPP:164`
@@ -89,27 +89,41 @@ encryption now blocks (below).**
   audit established triggers use `TARGET` handles (x64-safe). The individual
   event/action handlers were NOT audited — they need mission 2's INI to know which
   fire.
-- **Scenario-data extraction — BLOCKED by MIX encryption (new finding).** See KB.
+- **Scenario-data extraction — possible by scanning (corrected).** The MIX *index* is
+  encrypted but the *data* is plaintext, so scenario INIs can be recovered by scanning
+  the data region (66 found in `MAIN.MIX`). Mapping a specific mission (SCG02EA) to its
+  INI still needs the CRC index decrypted or content matching. See KB.
 
-### New finding: the owner's MIX archives are encrypted (KB correction)
+### New finding: the owner's MIX *index* is encrypted, but the *data* is plaintext (KB correction)
 The owner's Remastered `.MIX` files are NOT the plain layout `file_formats.md`
 documented. The game's reader (`CODE/MIXFILE.CPP:199-231`) first reads a 4-byte
 `{short First; short Second}` flag header. `First==0` => extended format;
-`Second` bit0 = digest, **bit1 = encrypted**. All six owner MIXes have
-`First=0, Second=2` => **Blowfish-encrypted**, with the Blowfish session key itself
-wrapped by a public-key cipher (`CODE/PKSTRAW.CPP` `CipherKey->Decrypt` -> `BF.Key`).
-So the FileHeader + SubBlock table (and the data) are ciphertext; the plain
-`Count/TotalSize/CRC-table` parse returns garbage. Extracting a scenario INI would
-require replicating Blowfish + the public-key step — disproportionate effort for this
-audit. Recorded in [../knowledge_base/file_formats.md](../knowledge_base/file_formats.md).
-This also means a future MIX-extraction tool (for save-editors / asset tooling) must
-handle the encrypted extended format, not just the plain packer output.
+`Second` bit0 = digest, **bit1 = index encrypted**. All six owner MIXes have
+`First=0, Second=2` => encrypted index, no digest. In that mode the constructor
+reads the `FileHeader` + `SubBlock` CRC/offset/size table through a `PKStraw`
+(Blowfish, session key wrapped by a public-key cipher, `CODE/PKSTRAW.CPP`), so the
+plain `Count/TotalSize/CRC-table` parse returns garbage. **But the embedded file
+data is plaintext**: `MixFileClass::Cache` (`:398-433`) fills the data buffer with a
+*raw* `FileStraw` read (no decryption straw), and `Offset` (`:567`) returns pointers
+straight into it — the game working at all proves this. Verified 2026-12-11:
+`MAIN.MIX` holds **66 readable scenario INIs** (`[Basic]`+`[Waypoints]`, plaintext
+`Theater=`: SNOW=36 / TEMPERATE=27 / INTERIOR=3). **So scenario INIs are NOT blocked
+— they are extractable by scanning the plaintext data region**; only the name→offset
+CRC lookup needs the index decrypted. (An earlier version of this note wrongly said
+the data was ciphertext / extraction disproportionate; corrected in
+[../knowledge_base/file_formats.md](../knowledge_base/file_formats.md).) This also
+means future MIX-extraction tooling has two options: scan the plaintext data, or
+replicate the index decryption.
 
-### Residual risk (not defusable statically)
+### Residual risk (defusable only by reading mission 2's INI or playing)
 Mission 2's specific trigger types, object classes (naval/aircraft/Soviet if present)
-and theater are defined in its encrypted INI. The generic systems are verified, but a
+and theater are defined in its scenario INI. The generic systems are verified, but a
 data-driven edge case (an unusual trigger config, a new unit's shape) can only be
-ruled out by playing or by decrypting the INI. See the watch list.
+ruled out by reading that INI or by playing. **The INI is now known to be extractable**
+(data plaintext; 66 scenario INIs sit in `MAIN.MIX`, theater split SNOW=36/TEMPERATE=27/
+INTERIOR=3 — so mission 2 could well be snow/interior, exercising the theater branches
+for the first time). Remaining blocker is only *identification*: which of the 66 is
+SCG02EA. See the watch list.
 
 ## Playtest watch list (for the owner's mission-2 run)
 1. **Mission load** (briefing -> first gameplay frame): a crash here points at
