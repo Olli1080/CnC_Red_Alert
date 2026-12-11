@@ -1,11 +1,11 @@
-# Mission 2+ static pre-audit — complete (static portion)
+# Mission 2+ static pre-audit — COMPLETE (code + data)
 
-Status: **static audit complete** (2026-12-11); no code changes were needed. The
-remaining risk is data-driven and deferred to the owner's mission-2 playtest (watch
-list below). Goal: statically audit the code paths
-mission 2+ exercises that the mission-1 playthrough + save/load self-test never
-touched, and defuse likely crashes *before* asking the owner to playtest. Headless;
-no owner input needed until the final playtest.
+Status: **fully complete** (2026-12-11, data pass added same day): the code paths were
+audited statically, and mission 2's scenario INI (`SCG02EA.INI`) was extracted from the
+owner's `MAIN.MIX` (nested `GENERAL.MIX` layer) and audited against the bug-class
+checklist. **No code changes were needed; no landmine found.** Remaining risk is
+playtest-only (see the shrunken watch list at the bottom). Headless throughout; the
+owner is needed only for the final mission-2 playtest.
 
 ## Why
 The owner has verified mission 1 end-to-end (play -> mission end -> score screen ->
@@ -37,8 +37,11 @@ mission 1 never fired, and the campaign-map -> next-mission transition.
 5. **Record findings** here + in the KB; produce a "playtest watch list" for the owner.
 
 ## Focus areas (from the request)
-- **Theater init**: TEMPERATE vs SNOW vs INTERIOR (DEFINES.H:2908). Mission 1 is
-  temperate; if mission 2+ uses snow/interior, that init + terrain/weather path is new.
+- **Theater init**: TEMPERATE vs SNOW vs INTERIOR (DEFINES.H:2908). ~~Mission 1 is
+  temperate~~ **CORRECTED 2026-12-11: mission 1 (`SCG01EA`) is `Theater=SNOW` too** —
+  read directly from the extracted INI. The snow theater path (terrain shapes `*.SNO`,
+  `SNOW.PAL`, snow color/shadow/fading tables) was therefore already exercised by the
+  owner-verified mission-1 run, and mission 2 uses the *same* theater.
 - **Object types the self-test didn't touch**: naval / aircraft / Soviet technos, and
   any object class mission 1 never spawned. Shape-load + spawn paths.
 - **Campaign transition**: `Map_Selection` selection logic (the WSA animation works;
@@ -87,12 +90,14 @@ encrypted), so it can be read statically once identified — see below.**
 - **Trigger system — data-driven, x64-safe mechanism.** Triggers carry
   `Event1/Event2/Action1/Action2` (`TRIGTYPE.H`) loaded from the INI; the save
   audit established triggers use `TARGET` handles (x64-safe). The individual
-  event/action handlers were NOT audited — they need mission 2's INI to know which
-  fire.
+  event/action handlers were NOT audited here — *(superseded same day: the
+  mission-2-relevant handlers are audited in the data-audit section below)*.
 - **Scenario-data extraction — possible by scanning (corrected).** The MIX *index* is
   encrypted but the *data* is plaintext, so scenario INIs can be recovered by scanning
   the data region (66 found in `MAIN.MIX`). Mapping a specific mission (SCG02EA) to its
-  INI still needs the CRC index decrypted or content matching. See KB.
+  INI still needs the CRC index decrypted or content matching.
+  *(Superseded same day: the index was decrypted — full recipe in the KB — and
+  `SCG02EA.INI` extracted by CRC lookup; see below.)* See KB.
 
 ### New finding: the owner's MIX *index* is encrypted, but the *data* is plaintext (KB correction)
 The owner's Remastered `.MIX` files are NOT the plain layout `file_formats.md`
@@ -115,26 +120,79 @@ the data was ciphertext / extraction disproportionate; corrected in
 means future MIX-extraction tooling has two options: scan the plaintext data, or
 replicate the index decryption.
 
-### Residual risk (defusable only by reading mission 2's INI or playing)
-Mission 2's specific trigger types, object classes (naval/aircraft/Soviet if present)
-and theater are defined in its scenario INI. The generic systems are verified, but a
-data-driven edge case (an unusual trigger config, a new unit's shape) can only be
-ruled out by reading that INI or by playing. **The INI is now known to be extractable**
-(data plaintext; 66 scenario INIs sit in `MAIN.MIX`, theater split SNOW=36/TEMPERATE=27/
-INTERIOR=3 — so mission 2 could well be snow/interior, exercising the theater branches
-for the first time). Remaining blocker is only *identification*: which of the 66 is
-SCG02EA. See the watch list.
+### Mission-2 data audit (2026-12-11, data pass) — `SCG02EA.INI` extracted and audited
+The owner's `MAIN.MIX` nests the logical MIX files as its 12 outer entries (see
+[../knowledge_base/file_formats.md](../knowledge_base/file_formats.md) §MIX for the full
+recipe); `SCG02EA.INI` (12 012 bytes) sits in nested `GENERAL.MIX` and was extracted by
+direct byte-copy. Mission 2 = **"Five to one"**: Greece (player) vs USSR/BadGuy with
+England+France allies; clear Soviet roadblocks so a supply convoy (`trks` team, 3×TRUK)
+can leave the map (`win` trigger = `LEAVES_MAP`). **`Theater=SNOW` — same theater as the
+owner-verified mission 1**, so the theater-branch risk flagged above is moot.
+
+- **Types**: every unit/structure/infantry/smudge/terrain code in the INI exists in the
+  code tables. Only **one** object class is new vs mission 1: **MEDI** (medic infantry;
+  shape `MEDI.SHP` verified present in nested `HIRES.MIX`, registered+cached at
+  `INIT.CPP:3000`). Terrain `T03/T06/T10/T12/T15` (new vs M1) verified present in
+  `TDATA.CPP` **and** as `*.SNO` shapes in the owner's actual nested `SNOW.MIX` (CRC-checked
+  against the archive). Team-member types `TRUK`/`MCV` (new teams) verified in nested
+  `CONQUER.MIX` (registered `INIT.CPP:3074`). No naval/aircraft units in this mission.
+- **Movies/VQ**: `Win=MONTPASS`, `Lose=FROZEN`, `Action=MCV`, `Brief=ALLY2` are all valid
+  `VQName` entries (`CONST.CPP:228/246/247/269`); movies are stubbed (`VQASTUB.CPP`) —
+  the same path mission 1's `SNOWBOMB`/`BMAP`/`LANDING` already proved safe.
+  `Action` is read as `Scen.ActionMovie` (`SCENARIO.CPP:2224`), i.e. a start movie, not a
+  placement action. `[Digest]` present (distinct SHA-1 from M1's) — digest verification
+  ran fine in M1.
+- **Triggers**: 27 triggers decoded against `TriggerTypeClass::Fill_In` +
+  `TEventClass/TActionClass::Read_INI` (`NewINIFormat=3` => numeric default branch).
+  All enum values in range. New vs M1 — actions `FIRE_SALE`/`SET_TIMER`/`STOP_TIMER`,
+  events `BUILD`/`LEAVES_MAP`/`ALL_DESTROYED`/`BUILDINGS_DESTROYED`/
+  `MISSION_TIMER_EXPIRED` — each handler audited x64-safe:
+  - `FIRE_SALE` (`TACTION.CPP:642`): `Data.House` is a 1-byte union alias of `Data.Value`;
+    `HousesType : signed char` (`DEFINES.H:1148`) matches Watcom's smallest-fit size
+    (pitfalls §20, applied systemically), so the port reads the same byte the original
+    did. M2's values `-254`/`-247` resolve to `HOUSE_USSR`/`HOUSE_BAD` — both valid
+    scenario houses, so `As_Pointer` (scan, `HOUSE.CPP:227`) returns non-NULL. No
+    truncation/pointer exposure.
+  - `SET_TIMER`/`STOP_TIMER` (`TACTION.CPP:488/518`): `Scen.MissionTimer` +
+    `Map.Redraw_Tab()` only — int/timer mechanics already exercised.
+  - `BUILD` (`TEVENT.CPP:369`): `JustBuiltStructure != Data.Structure`,
+    `StructType : signed char` (`DEFINES.H:1349`). `LEAVES_MAP` (`:318`): `Teams`
+    iteration with `CCPtr` pointer comparison. `ALL_DESTROYED`/`BUILDINGS_DESTROYED`
+    (`:442/457`): `ActiveBScan/UScan/IScan/VScan` masks. `MISSION_TIMER_EXPIRED`
+    (`:246`): timer check. All plain int/mask/pointer-compare code.
+  - Team/trigger refs (`CCPtr` = `int` ID into `FixedIHeap`, `CCPTR.H:83`): on a fresh
+    scenario load (`Free_All` then sequential allocate, no holes) heap slot ==
+    `Logical_ID` that the editor wrote, so refs are consistent. M2 uses teams 0–8 (9
+    teams exist) and trigger refs 8/19 (27 exist; the `trip`/`trp2` tripwire chains point
+    at the `det`/`det2` `DESTROY_OBJECT` triggers — coherent).
+- **Map bounds**: `[Map] X=43 Y=44 Width=50 Height=42` — inside the 128×128-cell world
+  (`MAP_CELL_W/H`, `DEFINES.H:497`); same parser as M1's 49/45/30/36.
+
+### Residual risk — now playtest-only
+The data-driven unknowns listed here earlier are resolved: mission 2's theater, objects,
+triggers and map are all known and statically clean. What remains unverified is runtime
+behavior only (first snow-theater *gameplay* with M2's object mix, the convoy
+win-condition, the tripwire chains, mid-mission save/load flow) — i.e. exactly what the
+owner's playtest will cover. The watch list below is reduced accordingly.
 
 ## Playtest watch list (for the owner's mission-2 run)
 1. **Mission load** (briefing -> first gameplay frame): a crash here points at
-   scenario load / theater init, not gameplay.
-2. **Theater**: if mission 2 is snow or interior (mission 1 is temperate), watch
-   terrain rendering, unit shadows and the palette/fading tables.
-3. **New units**: naval / aircraft / Soviet types mission 1 never spawned — watch
-   spawn, shape display and AI behavior.
-4. **Triggers / mission scripting**: reinforcements, win/lose conditions, EVA events —
-   note *which* trigger fires if something misbehaves.
-5. **Speech/EVA**: unverified; silence is expected, garbled audio is not.
-6. **Save/load mid-mission**: the round-trip mechanism is bit-exact-verified, but the
+   scenario load / theater init, not gameplay. (Static audit says this is clean.)
+2. ~~**Theater**~~ **Resolved statically**: mission 2 is SNOW, the same theater as the
+   verified mission 1 — no new theater risk. (If anything looks wrong visually, it is a
+   regression, not a new path.)
+3. **New object: the medic (MEDI)** — the only object class mission 1 never spawned
+   (`SCG02EA` has medics in places). Watch its spawn, shape and healing behavior.
+   Everything else M2 spawns was already on the map in M1.
+4. **Convoy win condition**: the `trks` TRUK team must be able to leave the map for the
+   `win` (`LEAVES_MAP`) trigger to fire; also the `amcv` MCV team + `Action=MCV` start
+   movie (stubbed). If the mission can't be won, check this first.
+5. **Tripwire chains**: destroying the `trip`/`trp2`-tagged structures force-fires the
+   `det`/`det2` `DESTROY_OBJECT` triggers (V19 demolition). Note if a chain misfires.
+6. **Triggers / mission scripting**: the 25-minute countdown (`ctdn` SET_TIMER 250),
+   `hunt` FIRE_SALE berserk state when 2 Soviet buildings die, timed jeep
+   reinforcements (`jep0..4`). Note *which* trigger fires if something misbehaves.
+7. **Speech/EVA**: unverified; silence is expected, garbled audio is not.
+8. **Save/load mid-mission**: the round-trip mechanism is bit-exact-verified, but the
    full menu-driven save/load *flow* is still unverified — a good moment to try it.
-7. **Movies**: skipped (stubbed) — known, not a crash.
+9. **Movies**: skipped (stubbed) — known, not a crash.
