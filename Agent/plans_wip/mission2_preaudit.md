@@ -204,12 +204,76 @@ dedicated pass. **Verdict: data, types, shape and code are all present and x64-s
   the medic voice lines `MRESPON1/MYESSIR1/MAFFIRM1/MMOVOUT1` (`AUDIO.CPP:194-197`) ride
   the sound system fixed in #26; audibility is a playtest item, not a crash risk.
 
+### Convoy win condition (2026-12-12, point-4 follow-up) — fully traced, x64-safe, no engine change
+Mission 2 is won by walking the supply convoy off the map edge. **Verdict: the whole
+`LEAVES_MAP → WIN` chain is original, unmodified code and x64-safe; the one x64-critical
+detail (`HousesType : signed char`) is already in place and is what makes the win read the
+correct house.**
+
+- **Win design + team decode** (`SCG02EA.INI`): the `trks` team = house ENGLAND, `IsSuicide`
+  (code=2), 3×TRUK, mission list `MOVE wp1→wp2→wp3→wp4→wp25`. The `win` trigger =
+  `LEAVES_MAP(team raw 0 = trks)` → `WIN`. `trks` is the only team the `win` trigger watches.
+- **wp25 is genuinely off-radar**: cell encoding `X = cell & 0x7F`, `Y = (cell>>7) & 0x7F`
+  (`DEFINES.H:540-560`/`INLINE.H`) → wp25 = 11472 = **(80, 89)**. The map radar is
+  `X=43 Y=44 Width=50 Height=42` → in-radar Y ∈ [44, 86). wp25's Y=89 is 3 cells below the
+  bottom edge, so `Map.In_Radar(wp25)` is false and `Is_Leaving_Map` will be true on this
+  mission. (X=80 is inside [43, 93); it is the Y that puts it off-map.)
+- **Exit chain — every step is original code**:
+  1. Team advances `MOVE(wp4)`→`MOVE(wp25)`; `TeamClass::Is_Leaving_Map` (`TEAM.CPP:2385-2398`)
+     returns true (current mission `TMISSION_MOVE` + waypoint not `In_Radar`).
+  2. That grants members leave permission: `FootClass::Is_Allowed_To_Leave_Map`
+     (`FOOT.CPP:2352-2366`) is true via `Team->Is_Leaving_Map()` (`:2363`).
+  3. `UnitClass::Can_Enter_Cell` (`UNIT.CPP:3084`) therefore allows off-radar entry (the
+     `!Is_Allowed_To_Leave_Map()` guard passes).
+  4. Mission-advance (`TEAM.CPP:718-729`) calls `Assign_Mission_Target(wp25)`; because
+     `Is_Leaving_Map()`, `movecell` stays wp25 (no `Nearby_Location` snap). `Coordinate_Move`
+     (`TEAM.CPP:1938`) orders each truck `MISSION_MOVE` toward wp25. (The GUARD flip in
+     `Assign_Mission_Target` at `:417` only re-tasks units that were on the *old* target at
+     wp4 — on-map, so it is not the deletion.)
+  5. Trucks drive off-radar; on reaching wp25, `Coordinate_Move` (`TEAM.CPP:1967-1969`)
+     clears the destination and calls `Enter_Idle_Mode()`.
+  6. `UnitClass::Enter_Idle_Mode` (`UNIT.CPP:1291`): TRUK is unarmed (RULES.INI `[TRUK]`),
+     not a harvester, not a loaner-with-cargo → `order = MISSION_GUARD` (`:1338`).
+  7. Now GUARD + off-radar + `IsLocked` → `UnitClass::Edge_Of_World_AI` (`UNIT.CPP:584-593`):
+     `Team->IsLeaveMap = true` + `delete this`. (This is the *only* unit-level `IsLeaveMap`
+     setter; infantry/vessel/aircraft have their own variants, but TRUK go through this one.)
+  8. All 3 trucks deleted → team empty. `TEVENT_LEAVES_MAP` (`TEVENT.CPP:318-328`) trips on
+     `ptr->Is_Empty() && ptr->IsLeaveMap`; the house check at `:322` is commented out, so it
+     fires regardless of the convoy's house.
+  9. `win` springs → `TACTION_WIN` (`TACTION.CPP:608-614`): `Data.House == PlayerPtr->Class->House`
+     → `PlayerPtr->Flag_To_Win()`.
+- **House semantics — the x64-critical piece**: `TActionClass::Data` is a union and
+  `Data.House` is `HousesType : signed char` (`DEFINES.H:1148`), a 1-byte alias over the low
+  byte of the 4-byte `Data.Value` (`TACTION.H:109-119`). The `win` WIN action's data field is
+  `-255` (0xFFFFFF01) → low byte `0x01` = `HOUSE_GREECE` = the player (`[Basic] Player=Greece`;
+  `PlayerPtr = HouseClass::As_Pointer(Scen.PlayerHouse)`, `INICODE.CPP:238`). So `1 == 1` →
+  `Flag_To_Win()`. This is the same low-byte pattern as FIRE_SALE's `-254`/`-247`
+  (→USSR/BAD) resolved above. **If `HousesType` were not pinned to 1 byte, `-255` would
+  compare as a full int and the player would be flagged to LOSE instead of WIN.** `win` and
+  `lose` both carry `-255`; `lose` (`ALL_DESTROYED`→`LOSE`, `TACTION.CPP:620-626`) with
+  `Data.House`=GREECE=player takes the `else` → `Flag_To_Lose()` — the correct "all Greek
+  forces destroyed = defeat".
+- **ENGLAND house on convoy/trigger is design, not a bug**: `trks` and `win` are house
+  ENGLAND(3) in a Greece-player mission — the allied-convoy framing. LEAVES_MAP ignores house
+  (commented check) and WIN explicitly targets the player's house, so the allied convoy
+  escaping = player victory. `IsSuicide` makes the trucks ignore nearby threats and keep
+  driving (`FOOT.CPP:501`) — correct for a run-for-the-edge.
+- **x64 safety**: `git diff 5e733d5..HEAD` shows `TEAM.CPP` / `DRIVE.CPP` / `TEVENT.CPP` /
+  `TRIGGER.CPP` are **unchanged (0 lines)**; the only diffs in `UNIT.CPP`/`FOOT.CPP`/
+  `TACTION.CPP`/`TRIGTYPE.CPP` are x64 casts/comments in unrelated functions (`Take_Damage`
+  signatures, `Read_INI` warnings) — **zero changed lines name any exit-chain function**. The
+  single x64-relevant change is `HousesType : signed char`, which is exactly what keeps the
+  WIN house comparison reading the byte the original did. Movement/pathfinding (`DRIVE.CPP`)
+  is untouched original code, and this is a shipped mission, so the off-map route is expected
+  to work; the residual is playtest confirmation only.
+
 ### Residual risk — now playtest-only
 The data-driven unknowns listed here earlier are resolved: mission 2's theater, objects,
-triggers and map are all known and statically clean. What remains unverified is runtime
-behavior only (first snow-theater *gameplay* with M2's object mix, the convoy
-win-condition, the tripwire chains, mid-mission save/load flow) — i.e. exactly what the
-owner's playtest will cover. The watch list below is reduced accordingly.
+triggers and map are all known and statically clean, and the convoy win-condition (point 4)
+is now fully traced through original, x64-safe code (see above). What remains unverified is
+runtime behavior only (first snow-theater *gameplay* with M2's object mix, the convoy
+actually driving off-map in play, the tripwire chains, mid-mission save/load flow) — i.e.
+exactly what the owner's playtest will cover. The watch list below is reduced accordingly.
 
 ## Playtest watch list (for the owner's mission-2 run)
 1. **Mission load** (briefing -> first gameplay frame): a crash here points at
@@ -223,9 +287,12 @@ owner's playtest will cover. The watch list below is reduced accordingly.
    deep-dive below): data, types, shape and the whole heal code path are present and
    x64-safe. Watch only whether it renders/heals/voices correctly in play. Everything
    else M2 spawns was already on the map in M1.
-4. **Convoy win condition**: the `trks` TRUK team must be able to leave the map for the
-   `win` (`LEAVES_MAP`) trigger to fire; also the `amcv` MCV team + `Action=MCV` start
-   movie (stubbed). If the mission can't be won, check this first.
+4. **Convoy win condition** — **resolved statically (point 4)**: the full
+   `LEAVES_MAP → WIN` chain is traced and x64-safe (see the convoy deep-dive above); the
+   win reads `HOUSE_GREECE` = the player via the 1-byte `HousesType` union alias. Watch
+   only whether the convoy actually drives off-map and the win sprong in play; also the
+   `amcv` MCV team + `Action=MCV` start movie (stubbed). If the mission can't be won, this
+   is still the first place to look.
 5. **Tripwire chains**: destroying the `trip`/`trp2`-tagged structures force-fires the
    `det`/`det2` `DESTROY_OBJECT` triggers (V19 demolition). Note if a chain misfires.
 6. **Triggers / mission scripting**: the 25-minute countdown (`ctdn` SET_TIMER 250),
