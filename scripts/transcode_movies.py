@@ -304,6 +304,16 @@ def transcode_one(name, args, tmpdir):
     with open(out_path, "wb") as f:
         f.write(header + video + audio_blob + palette)
     print("[%s] -> %s (%.1f MB)" % (name, out_path, os.path.getsize(out_path) / 1e6))
+    # free this movie's intermediates before the next one: the .y4m dump is
+    # uncompressed (~0.4-1.5 MB per frame) and a batch of ~85 movies would
+    # otherwise pile up 100+ GB in the temp dir (and leave it behind if the
+    # run is killed).
+    for tmp in (bk2, y4m, wav, pal, ivf, ogg):
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
     return "ok"
 
 

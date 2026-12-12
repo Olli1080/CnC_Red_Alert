@@ -485,6 +485,78 @@ static int WinTest_Mission2(void)
 	return(result);
 }
 
+/***************************************************************************
+ * MixProbe_Run -- env-gated headless diagnostic for movie reachability.  *
+ *                                                                         *
+ *   Triggered by the RA_MIXPROBE environment variable; called from        *
+ *   Main_Game right after Init_Game (same pattern as RA_WINTEST /         *
+ *   RA_MOVIE_TEST). For every file Play_Movie()/VQA_Open() would look     *
+ *   for, it reports whether the file is reachable at runtime and through  *
+ *   what mechanism (registered mixfile vs. loose disk file), then does an *
+ *   end-to-end open+read of SNOWBOMB.VQA and dumps its first bytes.       *
+ *                                                                         *
+ *   Why: the port's movie backend (VQANEW.CPP) only plays .RAV, but the   *
+ *   owner's Remastered MAIN.MIX still nests the original MOVIES1.MIX with *
+ *   the classic .VQA win/lose/intro movies. If those .VQA are reachable,  *
+ *   Play_Movie passes its availability check, VQA_Open fails the RAV      *
+ *   magic check, and the assert() at the end of Play_Movie kills the      *
+ *   game. This probe settles empirically which of the two happens.        *
+ *   Logs to MIXPROBE.LOG and exits (0 = probe ran).                       *
+ ***************************************************************************/
+static int MixProbe_Run(void)
+{
+	FILE * log = fopen("MIXPROBE.LOG", "w");
+	if (log == NULL) {
+		return(4);
+	}
+
+	static char const * const probe[] = {
+		"MOVIES1.MIX", "MOVIES2.MIX", "SCORES.MIX", "GENERAL.MIX", "CONQUER.MIX",
+		"SNOWBOMB.VQA", "MONTPASS.VQA", "TOOFAR.VQA", "BRDGTILT.VQA",
+		"SOVTSTAR.VQA", "BMAP.VQA", "LANDING.VQA", "ALLY1.VQA", "REDINTRO.VQA",
+		"movies\\SNOWBOMB.RAV", "movies\\REDINTRO.RAV",
+	};
+	int n = (int)(sizeof probe / sizeof probe[0]);
+	for (int i = 0; i < n; i++) {
+		MFCD * mixfile = 0;
+		long offset = 0, size = 0;
+		bool in_mix = MFCD::Offset(probe[i], 0, &mixfile, &offset, &size);
+		bool avail = CCFileClass(probe[i]).Is_Available();
+		fprintf(log, "%-22s available=%d  %s\n", probe[i], (int)avail,
+				in_mix ? "in registered mixfile" : (avail ? "on disk" : "MISSING"));
+		if (in_mix && mixfile != 0) {
+			fprintf(log, "    parent=%s  offset=%ld  size=%ld\n",
+					mixfile->Filename, offset, size);
+		}
+	}
+
+	/*
+	** End-to-end read test: open SNOWBOMB.VQA exactly the way VQA_Open's
+	** fallback would and dump the first bytes. "RAV1" magic would mean a
+	** playable cache file; anything else proves the classic .VQA is reachable
+	** but unplayable (-> VQA_Open fails -> Play_Movie's assert fires).
+	*/
+	{
+		CCFileClass f("SNOWBOMB.VQA");
+		if (f.Is_Available() && f.Open(READ) != -1) {
+			unsigned char hdr[16];
+			memset(hdr, 0, sizeof hdr);
+			long got = f.Read(hdr, sizeof hdr);
+			fprintf(log, "SNOWBOMB.VQA end-to-end read: got=%ld bytes: ", got);
+			for (long b = 0; b < got; b++) {
+				fprintf(log, "%02x ", hdr[b]);
+			}
+			fprintf(log, "\n");
+			f.Close();
+		} else {
+			fprintf(log, "SNOWBOMB.VQA end-to-end read: NOT reachable\n");
+		}
+	}
+
+	fclose(log);
+	return(0);
+}
+
 /***********************************************************************************************
  * Main_Game -- Main game startup routine.                                                     *
  *                                                                                             *
@@ -538,6 +610,14 @@ void Main_Game(int argc, char * argv[])
 	*/
 	if (getenv("RA_MOVIE_TEST")) {
 		exit(MovieTest_Run());
+	}
+
+	/*
+	** Env-gated headless movie-reachability probe (RA_MIXPROBE): logs to
+	** MIXPROBE.LOG and exits with 0. See MixProbe_Run above.
+	*/
+	if (getenv("RA_MIXPROBE")) {
+		exit(MixProbe_Run());
 	}
 #endif
 
@@ -3331,9 +3411,12 @@ void Play_Movie(char const * name, ThemeType theme, bool clrscrn)
 void Play_Movie(VQType name, ThemeType theme, bool clrscrn)
 {
 	if (name != VQ_NONE) {
-		if (name == VQ_REDINTRO) {
-			IsVQ640 = true;
-		}
+		// Render every movie natively at the game's 640x400 (VQ640 buffer + direct
+		// blit) instead of 320x200 + 2x interpolation. The .RAV sources are HD
+		// (720x396 / 1920x1080); the old 320x200 path discarded most of that detail
+		// and looked soft/aliased next to the rest of the 640x400 game. This is the
+		// same path REDINTRO already used (owner playtest: "videos sehen scheiße aus").
+		IsVQ640 = true;
 		Play_Movie(VQName[name], theme, clrscrn);
 		IsVQ640 = false;
 	}
@@ -4069,6 +4152,7 @@ void Check_VQ_Palette_Set(void);
 
 extern GraphicBufferClass VQ640;
 extern bool IsVQ640;
+extern int CopyType;
 long VQ_Call_Back(unsigned char *, long )
 {
 	int key = 0;
@@ -4081,10 +4165,22 @@ long VQ_Call_Back(unsigned char *, long )
 	if(IsVQ640) {
 		VQ640.Blit(SeenBuff);
 	} else {
+		/*
+		**	CopyType=1 (Line_Double) rather than the CopyType=0 default:
+		**	Asm_Interpolate writes only every OTHER destination row (it steps
+		**	dest by the full 2x row stride), leaving the skipped rows black --
+		**	visible as "every other line missing" over the movie. Line_Double
+		**	duplicates each horizontally-interpolated row, giving full 640x400
+		**	coverage; it is the same 2x path MAPSEL/SCORE already use.
+		*/
+		CopyType = 1;
 		Interpolate_2X_Scale(&SysMemPage, &SeenBuff, NULL);
+		CopyType = 0;
 	}
 #else
+	CopyType = 1;
 	Interpolate_2X_Scale(&SysMemPage, &SeenBuff, NULL);
+	CopyType = 0;
 #endif
 	//Call_Back();
 

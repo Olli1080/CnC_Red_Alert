@@ -59,6 +59,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <direct.h>			// _mkdir (RA_MOVIE_DUMP)
 
 #include "function.h"			// CODE globals (Options, SoundObject, ...); also pulls in ccfile.h
 
@@ -66,9 +67,19 @@
 // ad-hoc-declaration pattern VQASTUB.CPP used for VQA_PauseAudio).
 void Flag_To_Set_Palette(unsigned char *palette, long numbytes, unsigned long slowpal);
 
+// INTERPAL.CPP defines the 2x-scale copy mode; VQ_Call_Back (CONQUER.CPP) selects
+// 1 (Line_Double, full 640x400 coverage) for movie frames. The RA_MOVIE_DUMP
+// interpolation-stage check below uses it the same way.
+extern int CopyType;
+
 // WIN32LIB/AUDIO/SOUNDIO.CPP defines it (extern-declared there in SOUNDINT.CPP):
 // exponential 0..255 -> DirectSound 0..-10000 volume mapping used for all game audio.
 extern int Convert_HMI_To_Direct_Sound_Volume(int volume);
+
+// INTERPAL.CPP (the InterpolationPalette pointer it reads is declared in FUNCTION.H).
+// Builds the 256x256 PaletteInterpolationTable that Interpolate_Row uses for the
+// 320x200->640x400 movie upscale; called here once per movie at open.
+void Create_Palette_Interpolation_Table(void);
 
 /*---------------------------------------------------------------------------
  * Internal constants
@@ -123,6 +134,7 @@ struct MoviePlayer {
 	// --- palette ---
 	unsigned char lut[32768];			// rgb555 -> palette index (built once at open)
 	unsigned char pal6[768];			// 6-bit copy for Flag_To_Set_Palette (SetPalette masks in place)
+	unsigned char lum_pal[768];		// pal6 + SetPalette's luminance boost = the exact DAC palette
 	unsigned char *pal8;				// the 8-bit palette (points into file)
 
 	unsigned char *rgb;					// renderer scratch: vid_w x ImageHeight x 3
@@ -292,17 +304,45 @@ static int Movie_ParseAudio(MoviePlayer *p)
 }
 
 // Build the rgb555 -> palette-index LUT and the 6-bit palette copy.
+// The LUT must be a NEAREST-colour search: a plain key->index map (the first
+// implementation) leaves every 555 key that is not exactly one of the 256
+// palette colours at index 0, so midtones collapsed to palette entry 0 and
+// the picture rendered dark/patchy ("verpixelt, es fehlt sehr viel").
 static void Movie_BuildPalette(MoviePlayer *p)
 {
-	memset(p->lut, 0, sizeof p->lut);
-	for (int c = 0; c < 256; c++) {
-		int r = p->pal8[c * 3], g = p->pal8[c * 3 + 1], b = p->pal8[c * 3 + 2];
-		int key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
-		p->lut[key] = (unsigned char)c;
+	for (int key = 0; key < 32768; key++) {
+		const int r5 = (key >> 10) & 31, g5 = (key >> 5) & 31, b5 = key & 31;
+		const int r = (r5 << 3) | (r5 >> 2);			// 5-bit -> 8-bit
+		const int g = (g5 << 3) | (g5 >> 2);
+		const int b = (b5 << 3) | (b5 >> 2);
+		int best = 0, best_d = 0x7fffffff;
+		for (int c = 0; c < 256; c++) {
+			const int dr = r - p->pal8[c * 3];
+			const int dg = g - p->pal8[c * 3 + 1];
+			const int db = b - p->pal8[c * 3 + 2];
+			const int d = dr * dr + dg * dg + db * db;
+			if (d < best_d) { best_d = d; best = c; }
+		}
+		p->lut[key] = (unsigned char)best;
 	}
 	for (int i = 0; i < 768; i++) {
 		p->pal6[i] = (unsigned char)(p->pal8[i] >> 2);
 	}
+
+	// Build the game's 256x256 palette-interpolation table for THIS movie.
+	// Interpolate_Row -- VQ_Call_Back's 320x200->640x400 movie upscale -- reads
+	// PaletteInterpolationTable[a][b] for the blended pixel between adjacent
+	// source pixels a and b. The original loaded a precomputed table per movie
+	// from a .VQP file (SetPalette's memcpy); we ship no .VQP files and the game
+	// never builds the table itself (InterpolationPaletteChanged is never TRUE),
+	// so it stayed zeroed and every blended pixel collapsed to palette index 0
+	// -- the "wrong colours / artifacts" of the owner playtest. Build it here
+	// from the exact DAC palette (pal6 + SetPalette's luminance boost) so the
+	// upscale blends correctly.
+	memcpy(p->lum_pal, p->pal6, sizeof p->lum_pal);
+	Increase_Palette_Luminance(p->lum_pal, 15, 15, 15, 63);
+	InterpolationPalette = p->lum_pal;
+	Create_Palette_Interpolation_Table();
 }
 
 /*---------------------------------------------------------------------------
@@ -1074,20 +1114,121 @@ void VQA_ResumeAudio(void)
  * RA_MOVIE_TEST env-gated headless self-test (hooked from CONQUER.CPP's
  * Main_Game, same pattern as RA_WINTEST). Plays a capped number of frames of
  * a few representative .RAV movies through the real playback path and logs
- * to MOVIES_TEST.LOG. Exit code: 0 = all ok, 1 = a movie failed, 4 = no log.
+ * to MOVIES_TEST.LOG; RA_MOVIE_TEST=ALL instead plays every movie in
+ * movies\*.RAV at the real in-game 640x400 geometry (full-cache pass,
+ * 2026-12-12). Exit code: 0 = all ok, 1 = a movie failed, 4 = no log.
  *-------------------------------------------------------------------------*/
 
 static long MovieTest_frames = 0;
 static long MovieTest_content = 0;
 static long MovieTest_cap = 90;
 
-static long MovieTest_CallBack(unsigned char *screen, long)
+// RA_MOVIE_DUMP=1: write the first frames of the rendered page (raw palette
+// indices) to dump\<NAME>_<W>x<H>_<nn>.raw so they can be compared offline
+// against an ffmpeg reference downscale (the model/test can't eyeball images).
+static bool MovieTest_dump = false;
+static int MovieTest_dump_n = 0;
+static int MovieTest_dump_w = 0, MovieTest_dump_h = 0;
+static char MovieTest_dump_name[64];
+// Page geometry of the current test pass. The "is anything drawn" check in
+// MovieTest_CallBack samples the whole page with it (2026-12-12: CRONFAIL has
+// a black letterbox in its top rows, so a top-rows-only sample false-FAILed
+// it even though the movie decodes and renders fine).
+static int MovieTest_w = 320, MovieTest_h = 200;
+
+static void MovieTest_DumpFrame(unsigned char *screen, long frame)
+{
+	if (MovieTest_dump_name[0] == '\0') return;			// movie not selected for dumping
+	// dump the first frames plus a few mid/late ones (the open is a fade-in,
+	// frames 0-2 are black; the interesting content is later)
+	static long const want[] = { 0, 29, 59, 88 };
+	bool hit = false;
+	for (int i = 0; i < 4; i++) if (frame == want[i]) hit = true;
+	if (!hit) return;
+	char path[_MAX_PATH];
+	char fnum[16];
+	_snprintf(fnum, sizeof fnum, "_%03ld", frame);
+	_makepath(path, NULL, "dump", MovieTest_dump_name, ".RAW");
+	// append the frame number before the extension
+	char *dot = strrchr(path, '.');
+	size_t blen = (size_t)(dot - path);
+	char full[_MAX_PATH];
+	_snprintf(full, sizeof full, "%.*s%s%s", (int)blen, path, fnum, dot);
+	FILE *f = fopen(full, "wb");
+	if (f != NULL) {
+		fwrite(screen, 1, (size_t)MovieTest_dump_w * MovieTest_dump_h, f);
+		fclose(f);
+	}
+}
+
+// RA_MOVIE_DUMP=1 also runs the real 320x200->640x400 movie upscale that
+// VQ_Call_Back performs (Interpolate_2X_Scale with CopyType=1, reading the
+// PaletteInterpolationTable Movie_BuildPalette built at open) and dumps the
+// SeenBuff result, so the interpolation stage -- previously only verified by
+// inspection -- can be checked numerically offline against a Python model of
+// the same pipeline. File: 12-byte header {Width, XAdd, Pitch} (int32 each),
+// then min(SeenBuff height, 400) rows of Width bytes, gathered from the live
+// row stride so the layout is independent of the viewport geometry.
+static bool MovieTest_interp = false;
+
+static void MovieTest_DumpSeenBuff(long frame)
+{
+	if (!MovieTest_interp || MovieTest_dump_name[0] == '\0') return;
+	static long const want[] = { 0, 29, 59, 88 };
+	bool hit = false;
+	for (int i = 0; i < 4; i++) if (frame == want[i]) hit = true;
+	if (!hit) return;
+
+	const int w = SeenBuff.Get_Width();
+	const int xadd = SeenBuff.Get_XAdd();
+	const int pitch = SeenBuff.Get_Pitch();
+	const int stride = w + xadd + pitch;
+	unsigned char *base = (unsigned char *)SeenBuff.Get_Offset();
+	if (w <= 0 || stride <= 0 || base == NULL) return;
+	int rows = SeenBuff.Get_Height();
+	if (rows > 400) rows = 400;				// the upscale fills 2*200 rows
+
+	char path[_MAX_PATH];
+	char fnum[16];
+	_snprintf(fnum, sizeof fnum, "_%03ld", frame);
+	_makepath(path, NULL, "dump", MovieTest_dump_name, ".RAW");
+	char *dot = strrchr(path, '.');
+	size_t blen = (size_t)(dot - path);
+	char full[_MAX_PATH];
+	_snprintf(full, sizeof full, "%.*sSEEN%s%s", (int)blen, path, fnum, dot);
+
+	FILE *f = fopen(full, "wb");
+	if (f == NULL) return;
+	int hdr[3] = { w, xadd, pitch };
+	fwrite(hdr, 1, sizeof hdr, f);
+	for (int y = 0; y < rows; y++) {
+		fwrite(base + (size_t)y * stride, 1, (size_t)w, f);
+	}
+	fclose(f);
+}
+
+static long MovieTest_CallBack(unsigned char *screen, long frame)
 {
 	MovieTest_frames++;
-	// crude "is anything drawn" check: scan part of the page for non-zero pixels
+	if (MovieTest_dump) MovieTest_DumpFrame(screen, frame);
+	if (MovieTest_interp) {
+		// Run the real movie upscale exactly like VQ_Call_Back (CONQUER.CPP)
+		// does, then dump the SeenBuff result for offline comparison.
+		if (SysMemPage.Get_Width() == 320 && SysMemPage.Get_Height() == 200) {
+			memcpy((void *)(intptr_t)SysMemPage.Get_Offset(), screen, (size_t)320 * 200);
+			CopyType = 1;
+			Interpolate_2X_Scale(&SysMemPage, &SeenBuff, NULL);
+			CopyType = 0;
+			MovieTest_DumpSeenBuff(frame);
+		}
+	}
+	// crude "is anything drawn" check: scan the whole page for non-zero pixels
+	// (stride 61 is coprime with both 320*200 and 640*400, so the 4096 samples
+	// spread over the entire buffer instead of only its first ~28 KB)
 	const unsigned char *s = screen;
+	const size_t npix = (size_t)MovieTest_w * (size_t)MovieTest_h;
 	for (int i = 0; i < 4096; i++) {
-		if (s[(size_t)i * 7 % (320 * 200)] != 0) {
+		if (s[(size_t)i * 61 % npix] != 0) {
 			MovieTest_content++;
 			break;
 		}
@@ -1096,17 +1237,111 @@ static long MovieTest_CallBack(unsigned char *screen, long)
 	return 0;
 }
 
+/***************************************************************************
+ * MovieTest_RunAll -- RA_MOVIE_TEST=ALL: full-cache regression pass.      *
+ *                                                                         *
+ *   Enumerates movies\*.RAV and plays every movie through the real path   *
+ *   at the geometry the game actually uses (640x400; Play_Movie sets       *
+ *   IsVQ640 for every movie since 2026-12-12), silent, capped at          *
+ *   MovieTest_cap frames. Added 2026-12-12 for the 89-movie batch         *
+ *   transcode: proves open + dav1d decode + scale + quantize for the      *
+ *   whole cache (incl. the 4K/1080p sources), not just the fixed list.    *
+ *   Logs to MOVIES_TEST.LOG; exit 0 = all ok, 1 = failures/no cache.      *
+ ***************************************************************************/
+static int MovieTest_RunAll(FILE *log)
+{
+	int failures = 0, total = 0;
+	WIN32_FIND_DATAA ffd;
+	HANDLE h = FindFirstFileA("movies\\*.RAV", &ffd);
+	if (h == INVALID_HANDLE_VALUE) {
+		fprintf(log, "RA_MOVIE_TEST=ALL: no movies\\*.RAV found\n");
+		return 1;
+	}
+	static unsigned char page640[640 * 400];
+	do {
+		if (ffd.cFileName[0] == '.') continue;
+		char name[_MAX_FNAME];
+		char *dot = strrchr(ffd.cFileName, '.');
+		int baselen = dot ? (int)(dot - ffd.cFileName) : (int)strlen(ffd.cFileName);
+		if (baselen >= _MAX_FNAME) baselen = _MAX_FNAME - 1;
+		memcpy(name, ffd.cFileName, (size_t)baselen);
+		name[baselen] = '\0';
+
+		total++;
+		char fname[_MAX_FNAME + _MAX_EXT];
+		_makepath(fname, NULL, NULL, name, ".VQA");	// VQA_Open maps this to movies\<NAME>.RAV
+
+		VQAHandle *vqa = VQA_Alloc();
+		if (vqa == NULL) {
+			fprintf(log, "%s: VQA_Alloc failed\n", name);
+			failures++;
+			continue;
+		}
+		VQA_Init(vqa, NULL);
+		memset(page640, 0, sizeof page640);
+		VQAConfig cfg;
+		VQA_DefaultConfig(&cfg);
+		cfg.DrawerCallback = MovieTest_CallBack;
+		cfg.ImageWidth = 640;
+		cfg.ImageHeight = 400;
+		cfg.ImageBuf = page640;
+		cfg.OptionFlags &= ~VQAOPTF_AUDIO;			// silent: picture path only
+		MovieTest_w = 640; MovieTest_h = 400;
+
+		MovieTest_dump = false;
+		MovieTest_dump_name[0] = '\0';
+		MovieTest_frames = 0;
+		MovieTest_content = 0;
+		if (VQA_Open(vqa, fname, &cfg) != 0) {
+			fprintf(log, "%-12s: OPEN FAILED (movies\\%s.RAV)\n", name, name);
+			failures++;
+			VQA_Free(vqa);
+			continue;
+		}
+		long rc = VQA_Play(vqa, VQAMODE_RUN);
+		VQA_Close(vqa);
+		VQA_Free(vqa);
+		bool ok = (rc == 0 && MovieTest_frames > 0 && MovieTest_content > 0);
+		if (!ok) failures++;
+		fprintf(log, "%-12s: rc=%ld frames=%ld with_content=%ld -> %s\n",
+				name, rc, MovieTest_frames, MovieTest_content, ok ? "OK" : "FAIL");
+	} while (FindNextFileA(h, &ffd));
+	FindClose(h);
+
+	fprintf(log, "RA_MOVIE_TEST=ALL: %d movie%s, %d failure%s\n",
+			total, total == 1 ? "" : "s", failures, failures == 1 ? "" : "s");
+	return failures == 0 ? 0 : 1;
+}
+
 int MovieTest_Run(void)
 {
 	FILE *log = fopen("MOVIES_TEST.LOG", "w");
 	if (log == NULL) return 4;
 
+	// RA_MOVIE_TEST=ALL: full-cache pass over movies\*.RAV instead of the
+	// fixed representative list below.
+	{
+		const char *mode = getenv("RA_MOVIE_TEST");
+		if (mode && !_stricmp(mode, "ALL")) {
+			int rc = MovieTest_RunAll(log);
+			fclose(log);
+			return rc;
+		}
+	}
+
 	fprintf(log, "RA_MOVIE_TEST: .RAV movie cache self-test (%d frames per movie)\n",
 			(int)MovieTest_cap);
 
-	static char const * const tests[] = { "FROZEN", "SIZZLE", "AAGUN", "ALLY1" };
+	static char const * const tests[] = {
+		"FROZEN", "SIZZLE", "AAGUN", "ALLY1",			// original verification set
+		"ALLY2", "REDINTRO", "MONTPASS", "MCV",			// M2 briefing chain + startup intro
+		"SIZZLE2",										// title-screen animation (SEL_INTRO)
+	};
 	const int ntests = (int)(sizeof tests / sizeof tests[0]);
 	int failures = 0;
+
+	MovieTest_dump = (getenv("RA_MOVIE_DUMP") != NULL);
+	if (MovieTest_dump) _mkdir("dump");
 
 	for (int t = 0; t < ntests; t++) {
 		char fname[_MAX_FNAME + _MAX_EXT];
@@ -1128,6 +1363,18 @@ int MovieTest_Run(void)
 		cfg.ImageWidth = 320;
 		cfg.ImageHeight = 200;
 		cfg.ImageBuf = page;
+		MovieTest_w = 320; MovieTest_h = 200;
+		if (MovieTest_dump && (!strcmp(tests[t], "ALLY2") || !strcmp(tests[t], "REDINTRO"))) {
+			MovieTest_dump = true;
+			MovieTest_dump_n = 0;
+			MovieTest_dump_w = 320;
+			MovieTest_dump_h = 200;
+			_snprintf(MovieTest_dump_name, sizeof MovieTest_dump_name, "%s_320x200", tests[t]);
+			MovieTest_interp = true;					// also verify the 640x400 upscale stage
+		} else {
+			MovieTest_dump_name[0] = '\0';				// no stale dumps for other movies
+			MovieTest_interp = false;
+		}
 		if (!Debug_Quiet && Get_Digi_Handle() != -1) {
 			cfg.OptionFlags |= VQAOPTF_AUDIO;
 			cfg.SoundObject = SoundObject;
@@ -1152,6 +1399,51 @@ int MovieTest_Run(void)
 				tests[t], rc, MovieTest_frames, MovieTest_content, (int)want_audio,
 				(rc == 0 && MovieTest_frames > 0 && MovieTest_content > 0) ? "OK" : "FAIL");
 		if (rc != 0 || MovieTest_frames <= 0 || MovieTest_content <= 0) failures++;
+	}
+
+	// Extra pass: render EVERY movie at the 640x400 VQ640 geometry the game now
+	// uses for all of them (Play_Movie sets IsVQ640 unconditionally), with failure
+	// counting. The 720x396 and 320x156 sources in particular were only ever
+	// exercised at 320x200 before, so this is the pass that proves the real
+	// in-game path for every movie in the cache.
+	if (MovieTest_dump) {
+		MovieTest_interp = false;						// no interpolation on the VQ640 path
+		static unsigned char page640[640 * 400];
+		const int n640 = (int)(sizeof tests / sizeof tests[0]);
+		for (int t = 0; t < n640; t++) {
+			char fname[_MAX_FNAME + _MAX_EXT];
+			_makepath(fname, NULL, NULL, tests[t], ".VQA");
+			VQAHandle *vqa = VQA_Alloc();
+			if (vqa == NULL) { failures++; continue; }
+			VQA_Init(vqa, NULL);
+			memset(page640, 0, sizeof page640);
+			VQAConfig cfg;
+			VQA_DefaultConfig(&cfg);
+			cfg.DrawerCallback = MovieTest_CallBack;
+			cfg.ImageWidth = 640;
+			cfg.ImageHeight = 400;
+			cfg.ImageBuf = page640;
+			cfg.OptionFlags &= ~VQAOPTF_AUDIO;		// silent: we only want the picture
+			MovieTest_w = 640; MovieTest_h = 400;
+			MovieTest_dump_n = 0;
+			MovieTest_dump_w = 640;
+			MovieTest_dump_h = 400;
+			_snprintf(MovieTest_dump_name, sizeof MovieTest_dump_name, "%s_640x400", tests[t]);
+			if (VQA_Open(vqa, fname, &cfg) == 0) {
+				MovieTest_frames = 0;
+				MovieTest_content = 0;
+				long rc64 = VQA_Play(vqa, VQAMODE_RUN);
+				fprintf(log, "%s_640x400: rc=%ld frames=%ld with_content=%ld -> %s\n",
+						tests[t], rc64, MovieTest_frames, MovieTest_content,
+						(rc64 == 0 && MovieTest_frames > 0 && MovieTest_content > 0) ? "OK" : "FAIL");
+				if (rc64 != 0 || MovieTest_frames <= 0 || MovieTest_content <= 0) failures++;
+			} else {
+				fprintf(log, "%s_640x400: OPEN FAILED\n", tests[t]);
+				failures++;
+			}
+			VQA_Close(vqa);
+			VQA_Free(vqa);
+		}
 	}
 
 	fprintf(log, "RA_MOVIE_TEST: %s (%d failure%s)\n",

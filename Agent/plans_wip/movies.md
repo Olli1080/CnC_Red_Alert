@@ -1,11 +1,100 @@
 # Movies (briefings, intro, cutscenes) - plan and findings
 
-Status: **in-game backend implemented and headlessly verified (2026-12-12).** `CODE/VQANEW.CPP`
-(replaces `VQASTUB.CPP` in the build) plays the offline-transcoded `.RAV` cache behind the unchanged
-`VQA_*` API. The permanent `RA_MOVIE_TEST` self-test passes on FROZEN/SIZZLE/AAGUN/ALLY1 (90 frames
-each, audio requested, exit 0). Remaining: owner playtest (intro + M2 briefing) - audible audio,
-palette look, ESC/pause behavior.
+Status: **backend implemented, three owner-playtest picture bugs root-caused, fixed and numerically
+verified (2026-12-12).** `CODE/VQANEW.CPP` (replaces `VQASTUB.CPP` in the build) plays the
+offline-transcoded `.RAV` cache behind the unchanged `VQA_*` API. **Batch transcode done 2026-12-12:
+89 new movies, 0 failures; cache now 98 `.RAV` (267 MB) covering every campaign-referenced movie;
+full-cache playback verified (`RA_MOVIE_TEST=ALL`: 98/98 OK at the real 640×400 geometry).**
+Remaining: owner playtest (audible audio, ESC/pause, real briefing flow in-game).
 Originally written 2026-11-07; options analysis kept below for history.
+
+## Assert mystery resolved + campaign movie coverage (2026-12-12)
+
+**Why the owner reached the score screen although mission movies are unreachable:** the classic
+mission movies (`SNOWBOMB.VQA`, `TOOFAR.VQA`, ... ) ARE reachable at runtime - the owner's
+Remastered `MAIN.MIX` still nests the original `MOVIES1.MIX` (52 entries) - so `Play_Movie`'s
+availability gate passes, our RAV-only `VQA_Open` rejects the classic `FORM...VQAVQHD` container,
+and control reaches the `assert` at the end of `Play_Movie` (`CODE/CONQUER.CPP` ~:3380). The
+assert reads `bool error = true; assert(error);` - **always true, never fires** (dead code in the
+Westwood original; they meant `assert(!error)`). Effect: silent graceful movie skip, no
+`ASSERT.TXT`, no crash. Verified with the new permanent probe `RA_MIXPROBE` (`MixProbe_Run`,
+`CODE/CONQUER.CPP`, logs `MIXPROBE.LOG`): all 8 classic mission movies `available=1` inside the
+registered `MOVIES1.MIX` blob; end-to-end read of `SNOWBOMB.VQA` returns classic-header bytes.
+Details: [x64_porting_pitfalls.md](../knowledge_base/x64_porting_pitfalls.md) §29.
+
+**Coverage, measured with `scripts/mixtools/collect_movies.py`** (scenario INIs from the nested
+`GENERAL.MIX` x `.RAV` present x `.BK2` sources in the owner's `MOVIES_RA.MEG`):
+- 90 distinct movie names referenced by 66 scenario INIs (Allied `SCG*`, Soviet `SCU*`, challenge
+  `SCH*`; one entry is a data oddity - `SCG03EB.INI` carries a second, bogus
+  `Win=0,1,0,0,31,...` line from the original data; harmless, no movie resolves from it).
+- **6 have a `.RAV` and play**: AAGUN, ALLY1, ALLY2, FROZEN, MCV, MONTPASS. (REDINTRO/SIZZLE/
+  SIZZLE2 exist as `.RAV` too but are not referenced by scenario INIs - intro/attract movies.)
+- **83 are missing a `.RAV` - and ALL 83 have a `.BK2` source in `MOVIES_RA.MEG`**, i.e. all are
+  transcodable with the proven pipeline (`scripts/transcode_movies.py`). This includes every
+  mission the owner can currently reach: M1 win `SNOWBOMB`, M3 intro `BRDGTILT` / win `TOOFAR` /
+  lose `SOVTSTAR`, plus all briefings (`ALLY4`-`ALLY14`, `SOVIET1`-`SOVIET14`) and most win/lose/
+  action cutscenes.
+- Only `ALLYEND`, `SHIPYARD`, `ENGLISH` (VQName entries, not referenced by any scenario INI) have
+  neither `.BK2` nor `.RAV` - no campaign impact.
+
+**Batch transcode DONE (2026-12-12, owner-invoked):** `scripts/transcode_movies.py --all` ran
+~30 min, **89 new movies, 0 errors**; cache now **98 `.RAV` (267 MB)** — every campaign-referenced
+movie is covered (the 83 + ANTEND/ANTINTRO extras; the 4K `SNSTRAFE` transcodes to 32 MB in ~5
+min). `collect_movies.py` re-run afterwards: 0 referenced movies missing (only the known
+`SCG03EB.INI` bogus-line artifact). The script now deletes each movie's intermediates (the .y4m
+dump alone is 0.4–1.5 MB/frame; SNSTRAFE's was 56 GB) — required for a 100+ GB-free batch run.
+
+**Full-cache playback verified** with the new `RA_MOVIE_TEST=ALL` mode (2026-12-12): enumerates
+`movies\*.RAV` and plays each at the real in-game 640×400 geometry (silent, 90 frames) —
+**98/98 OK**. One test-harness false positive found and fixed along the way: the "anything drawn"
+check only sampled the first ~28 KB of the page, so `CRONFAIL` (black letterbox in its top rows,
+YAVG 0.04 vs 68.4 below) false-FAILed although it decodes fine; the check now samples the whole
+page with a stride coprime to the buffer size.
+
+## Owner playtest round 1 (2026-12-12): picture bugs, all root-caused and fixed
+
+Owner reports after the first playable build: (1) "verpixelt, es fehlt sehr viel" (dark/patchy),
+(2) "es fehlen viele Zeilen" (every other row black), (3) "echt viele Artefakte ... bis hin zu
+falschen Farben" (artifacts incl. wrong colors). Three independent root causes, all fixed
+(uncommitted at time of writing):
+
+1. **Dark/patchy picture** - `Movie_BuildPalette` used a plain rgb555-key->index map, so every
+   15-bit key that was not exactly one of the 256 palette colors fell to index 0. Fixed: true
+   32768x256 nearest-color LUT built once at open. Verified corr 0.992-0.998, MAD 0.8-2.1 vs
+   ffmpeg for ALLY2/REDINTRO at 320x200 and 640x400 (`RA_MOVIE_DUMP`).
+2. **Every other row black** - `VQ_Call_Back` used the `CopyType=0` default (`Asm_Interpolate`),
+   which writes 640 bytes/row but steps dest by the full 1280-byte stride (confirmed in the
+   original `WINASM.ASM`), leaving skipped rows black. Fixed: `CopyType=1`
+   (`Asm_Interpolate_Line_Double`, duplicates each row; the same path MAPSEL/SCORE use). The
+   wrong "harmless in practice" comment in `WINASM.CPP` was corrected.
+3. **Wrong colors/artifacts** - the `PaletteInterpolationTable` (256x256, read by
+   `Interpolate_Row` for the blended pixel between adjacent source pixels) was NEVER populated:
+   the original loaded a precomputed table per movie from a `.VQP` file (`SetPalette`'s memcpy,
+   gated on `PalettesRead`), but no `.VQP` exists anywhere (our movies are transcoded, and
+   `AAGUN.VQP` fallback is absent too), and the game never builds the table itself
+   (`InterpolationPaletteChanged` is never set TRUE; `InterpolationPalette` had no assignment
+   site in CODE/). Result: table zeroed -> every blended pixel = palette index 0 (measured:
+   19.05% of pixels wrong on ALLY2 frame 29 - the "wrong colors"); after MAPSEL/SCORE had run
+   their identity-table hack (`memset(&Table[x][0],x,256)`) -> blocky nearest-neighbor (12.05%
+   wrong). Fixed: `Movie_BuildPalette` now also builds `lum_pal` = pal6 + the exact
+   `Increase_Palette_Luminance(15,15,15,63)` boost `SetPalette` applies (verified: `Set_Palette`
+   is a pure copy path, no further transform), assigns `InterpolationPalette = lum_pal` and calls
+   `Create_Palette_Interpolation_Table()` once per movie at open. Nothing overwrites it during
+   playback (`PalettesRead` stays FALSE; MAPSEL/SCORE don't run mid-movie).
+
+**Numerical verification of the whole upscale stage** (previously only inspection): the
+`RA_MOVIE_DUMP` self-test now additionally runs the real `Interpolate_2X_Scale(&SysMemPage,
+&SeenBuff, NULL)` with `CopyType=1` per frame (exactly like `VQ_Call_Back`) and dumps the
+SeenBuff 640x400 region (`<NAME>_320x200SEEN_<nn>.RAW`, 12-byte {Width,XAdd,Pitch} header +
+400x640 rows; live geometry came out packed (640,0,0) as the WIN32 `SeenBuff` viewport over the
+system-memory `VisiblePage` implies). `build/runtest/verify_interp.py` rebuilds lum_pal ->
+nearest-color midpoint table -> `Interpolate_Row`/`Line_Double` in Python and compares:
+**0/256000 mismatches, MAD=0.00000, all 4 dumped frames of ALLY2 and REDINTRO.** The old
+behaviours measure 19.05% (zero table) / 12.05% (identity table) wrong pixels on the same
+frame - the check is not vacuous.
+
+Unverified remaining: audible audio, ESC/pause/focus behavior, real briefing/intro flow - owner
+playtest (game relaunched with the fixes).
 
 ## Current state (2026-12-12)
 

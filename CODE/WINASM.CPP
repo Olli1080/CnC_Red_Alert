@@ -70,11 +70,16 @@ extern "C" void __cdecl ModeX_Blit(void * source)
 //
 // The three variants differ only in how they fill the SECOND destination row that corresponds to
 // each source row: Asm_Interpolate doesn't fill it at all (dest_width, precomputed by the caller as
-// 2x the real per-row stride, skips straight over it - only used where CopyType is never actually
-// set to the case that calls this, so the gap is harmless in practice); Line_Double duplicates the
-// same interpolated row into it (vertical nearest-neighbor); Line_Interpolate (never actually
-// reached - CopyType is only ever 0 or 1 anywhere in this codebase - ported anyway for completeness)
-// blends vertically between consecutive interpolated rows to synthesize a genuinely new one.
+// 2x the real per-row stride, skips straight over it); Line_Double duplicates the same interpolated
+// row into it (vertical nearest-neighbor); Line_Interpolate blends vertically between consecutive
+// interpolated rows to synthesize a genuinely new one.
+//
+// NOTE (movie fix): the earlier claim here that Asm_Interpolate's row gap is "harmless in practice"
+// was WRONG - CopyType defaults to 0, and VQ_Call_Back (CONQUER.CPP) uses that default for movie
+// frames, so every non-VQ640 movie rendered with every other destination row left black ("every
+// other line missing", owner playtest report). The faithful-as-shipped CopyType=0 path has a real
+// visible gap; VQ_Call_Back now selects CopyType=1 (Line_Double, full coverage) like MAPSEL/SCORE.
+// Asm_Interpolate itself is kept byte-faithful to WINASM.ASM.
 
 extern "C" unsigned char PaletteInterpolationTable[256][256];
 
