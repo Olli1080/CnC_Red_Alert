@@ -1319,14 +1319,27 @@ int BGMessageBox(char const * msg, int btn1, int btn2)
 {
 #define BUFFSIZE 511
 	char buffer[BUFFSIZE];
-	int retval;
+	// Port fix (2026-12-12): only set inside the `if (buttonlist)` loop, but
+	// read unconditionally by the palette switch + return below - same
+	// uninitialized-read class as MSGBOX.CPP's WWMessageBox (MSVC /RTC1).
+	int retval = 0;
 	bool process;								// loop while true
 	KeyNumType input;							// user input
 	int selection;
 	bool pressed;
 	int curbutton;
 	TextButtonClass * buttons[3];
-	BOOL display;									// display level
+	// Port fix: was an uninitialized BOOL. The buttons are ONLY drawn inside
+	// `if (display)` in the input loop below (unlike MSGBOX.CPP, which draws them
+	// up front and initializes display=false), so it must start TRUE or the
+	// briefing buttons never appear; the original DOS build relied on stack garbage
+	// being non-zero here. Under MSVC /RTC1 (Debug) the first read of the
+	// uninitialized variable aborted with "Run-Time Check Failure #3 - The variable
+	// 'display' is being used without being initialized" -- hit when starting
+	// mission 3 ("Dead End", SCG03EA.INI), the first Allied mission with
+	// Brief=<none> whose Start_Scenario therefore shows this text restatement
+	// (SCENARIO.CPP:366-374) instead of a briefing movie.
+	BOOL display = TRUE;							// display level
 	int  realval[5];
 	int  morebutton = 3;						// which button says "more": 2 or 3?
 
@@ -1394,7 +1407,12 @@ int BGMessageBox(char const * msg, int btn1, int btn2)
 	**	characters for each.
 	*/
 	char b1char, b2char, b3char;	// 1st char of each string
-	int bwidth, bheight;				// button width and height
+	// Port fix (2026-12-12): same uninitialized-read as MSGBOX.CPP's WWMessageBox
+	// (bwidth/bheight only set when b1txt != NULL, but the button objects below
+	// are constructed unconditionally -> MSVC /RTC1 failure #3). b1txt can become
+	// NULL when both button texts are empty (see the promotion above). Defaults =
+	// the values the 1-button case computes below.
+	int bwidth = 80, bheight = FontHeight + FontYSpacing + 2;
 	int numbuttons = 0;
 	if (b1txt) {
 		b1char = toupper(b1txt[0]);

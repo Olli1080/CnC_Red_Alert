@@ -2896,7 +2896,9 @@ int TechnoClass::Rearm_Delay(bool second, int which) const
  *=============================================================================================*/
 bool TechnoClass::Electric_Zap(TARGET target, int which, COORDINATE source_coord, unsigned char * remap)
 {
-	int x,y,x1,y1;
+	int x = 0, y = 0, x1 = 0, y1 = 0;	// only written by the Coord_To_Pixel calls below when
+									// gonnadraw; init silences the /RTC uninit check (the
+									// original x86 build read indeterminate stack at "savex = x")
 	COORDINATE source;
 
 	if (source_coord != 0) {

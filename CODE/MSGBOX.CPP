@@ -78,7 +78,11 @@ int WWMessageBox::Process(const char * msg, const char * b1txt, const char * b2t
 {
 #define BUFFSIZE (511)
 	char buffer[BUFFSIZE];
-	bool retval;
+	// Port fix (2026-12-12): only set inside the `if (buttonlist)` loop below,
+	// but returned unconditionally - buttonless boxes (e.g. TXT_LOADING) would
+	// trip MSVC /RTC1 "variable used without being initialized" (same class as
+	// the bwidth fix below; the callers of buttonless boxes ignore the result).
+	bool retval = 0;
 	bool process;								// loop while true
 	int selection;
 	bool pressed;
@@ -106,7 +110,15 @@ int WWMessageBox::Process(const char * msg, const char * b1txt, const char * b2t
 	**	Examine the optional button parameters. Fetch the width and starting
 	**	characters for each.
 	*/
-	int bwidth, bheight;				// button width and height
+	// Port fix (2026-12-12): buttonless boxes (b1txt==NULL, e.g. the TXT_LOADING
+	// box LOADDLG.CPP shows before Load_Game) left bwidth/bheight uninitialized,
+	// but button1/button2 below are constructed unconditionally with them ->
+	// MSVC /RTC1 "Run-Time Check Failure #3 - the variable 'bwidth' is being used
+	// without being initialized" (owner hit this loading a save). Harmless in the
+	// Watcom original (stack garbage; with numbuttons==0 the buttons are never
+	// added to the list, drawn or processed). Defaults = the values the 1-button
+	// case computes below, matching the "All are initialized" comment.
+	int bwidth = 30 * RESFACTOR, bheight = FontHeight + FontYSpacing + (2 * RESFACTOR);
 	int numbuttons = 0;
 	if (b1txt != NULL) {
 
