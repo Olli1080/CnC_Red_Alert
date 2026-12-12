@@ -5,3 +5,6 @@ CMakeUserPresets.json
 
 # vcpkg manifest-mode local install tree (if ever generated outside externals/vcpkg)
 /vcpkg_installed/
+
+# Python bytecode (scripts/transcode_movies.py etc.)
+__pycache__/

@@ -268,7 +268,7 @@ set(CODE_SOURCES
     VESSEL.CPP
     VISUDLG.CPP
     VORTEX.CPP
-    VQASTUB.CPP
+    VQANEW.CPP
     W95TRACE.CPP
     WARHEAD.CPP
     WEAPON.CPP
@@ -326,7 +326,9 @@ target_compile_definitions(redalert_code PRIVATE
     ENGLISH=1
 )
 
-target_link_libraries(redalert_code PUBLIC win32lib)
+# VQANEW.CPP (the .RAV movie backend) decodes AV1 with dav1d and Opus audio
+# with libopus; both are vcpkg dependencies (vcpkg.json + cmake/FindDependencies.cmake).
+target_link_libraries(redalert_code PUBLIC win32lib dav1d::dav1d Opus::opus)
 
 # Sub-milestone 1c (Agent/plans_wip/modernization_cmake_vcpkg.md): the actual executable. WinMain
 # lives in STARTUP.CPP, already part of redalert_code, so this target is just redalert_code plus

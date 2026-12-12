@@ -526,6 +526,7 @@ char const * Fading_Table_Name(char const * base, TheaterType theater);
 void Unselect_All(void);
 void Play_Movie(char const * name, ThemeType theme=THEME_NONE, bool clrscrn=true);
 void Play_Movie(VQType name, ThemeType theme=THEME_NONE, bool clrscrn=true);
+int MovieTest_Run(void);	// RA_MOVIE_TEST self-test entry point (VQANEW.CPP)
 bool Main_Loop(void);
 TheaterType Theater_From_Name(char const * name);
 void Main_Game(int argc, char * argv[]);

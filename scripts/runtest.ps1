@@ -99,6 +99,14 @@ function Do-Deploy {
     if (-not (Test-Path (Join-Path $TestDir 'MAIN.MIX'))) { Do-Setup }
     Copy-Item $ExeSrc (Join-Path $TestDir 'redalert.exe') -Force
     if (Test-Path $PdbSrc) { Copy-Item $PdbSrc (Join-Path $TestDir 'redalert.pdb') -Force }
+    # Runtime DLL dependencies (dav1d.dll, opus.dll - the .RAV movie backend; MSBuild copies them
+    # next to CODE\$Config\redalert.exe automatically, but the test dir needs its own copies).
+    $VcpkgBin = Join-Path $BuildDir "vcpkg_installed\x64-windows\$Config\bin"
+    if (Test-Path $VcpkgBin) {
+        Get-ChildItem $VcpkgBin -Filter *.dll -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path $TestDir $_.Name) -Force
+        }
+    }
 }
 
 function Do-Run {

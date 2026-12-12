@@ -529,6 +529,16 @@ void Main_Game(int argc, char * argv[])
 	if (getenv("RA_WINTEST")) {
 		exit(WinTest_Mission2());
 	}
+
+	/*
+	** Env-gated headless movie self-test (RA_MOVIE_TEST): plays a frame-capped
+	** slice of the .RAV movie cache through the real VQA_* playback path; logs
+	** to MOVIES_TEST.LOG and exits with a distinct code (0 = all movies ok).
+	** See MovieTest_Run in VQANEW.CPP.
+	*/
+	if (getenv("RA_MOVIE_TEST")) {
+		exit(MovieTest_Run());
+	}
 #endif
 
 	/*
@@ -3183,7 +3193,15 @@ void Play_Movie(char const * name, ThemeType theme, bool clrscrn)
 		//			Mono_Set_Cursor(0, 0);Mono_Printf("[%s]", fullname);
 		#endif
 
-		if (!CCFileClass(fullname).Is_Available()){
+		/*
+		**	Movie availability: the original .VQA cache OR the offline-transcoded
+		**	.RAV movie cache (movies\NAME.RAV, built by scripts/transcode_movies.py
+		**	from the owner's own game data; played by VQANEW.CPP's dav1d/opus
+		**	backend behind the unchanged VQA_* API).
+		*/
+		char ravname[_MAX_PATH + 1];
+		_makepath(ravname, NULL, "movies", name, ".RAV");
+		if (!CCFileClass(fullname).Is_Available() && !CCFileClass(ravname).Is_Available()){
 			#ifdef CHEAT_KEYS
 			//		 Mono_Printf("fullname: %s\n", fullname);
 			#endif	//CHEAT_KEYS
