@@ -58,6 +58,48 @@ static ID3D11PixelShader	* PresentPixelShader	= NULL;
 static int PresentWidth	= 0;
 static int PresentHeight	= 0;
 
+// RA_SCORETRACE diagnostic (2026-12-12): counts the frames actually handed to the
+// swap chain, so SCORE.CPP's trace can tell "presents ran but the window still
+// looked frozen" from "nothing presented during the window". Inert otherwise.
+long g_PresentCalls = 0;
+long Get_Present_Count(void) { return g_PresentCalls; }
+
+// RA_SCORETRACE diagnostic (2026-12-12, phase 2): the owner cannot read images, so
+// this samples what the real window currently displays - numerically. PrintWindow with
+// PW_RENDERFULLCONTENT composites the window (including the DXGI swap-chain contents)
+// into a memory bitmap; GetPixel then reads the given points. game_pts are in 640x400
+// game coordinates and get scaled to the window's client rect. Returns false if the
+// window/DC/print failed; otherwise rgb_out holds `count` packed 0x00RRGGBB values.
+bool Get_Window_Game_Sample(int const (*game_pts)[2], int count, unsigned long * rgb_out) {
+	if (!MainWindow || PresentWidth <= 0 || PresentHeight <= 0) return false;
+	RECT rc;
+	if (!GetClientRect(MainWindow, &rc)) return false;
+	int cw = rc.right - rc.left;
+	int ch = rc.bottom - rc.top;
+	if (cw <= 0 || ch <= 0 || cw > 8192 || ch > 8192) return false;
+
+	HDC window_dc = GetDC(MainWindow);
+	if (window_dc == NULL) return false;
+	HDC mem_dc = CreateCompatibleDC(window_dc);
+	HBITMAP bmp = CreateCompatibleBitmap(window_dc, cw, ch);
+	HGDIOBJ old_bmp = SelectObject(mem_dc, bmp);
+	bool ok = false;
+	if (mem_dc && bmp && PrintWindow(MainWindow, mem_dc, 0x2 /*PW_RENDERFULLCONTENT*/)) {
+		for (int i = 0; i < count; i++) {
+			int wx = (int)(((long long)game_pts[i][0] * cw) / PresentWidth);
+			int wy = (int)(((long long)game_pts[i][1] * ch) / PresentHeight);
+			COLORREF c = GetPixel(mem_dc, wx, wy);
+			rgb_out[i] = (c & 0xFFFFFF);
+		}
+		ok = true;
+	}
+	SelectObject(mem_dc, old_bmp);
+	DeleteObject(bmp);
+	DeleteDC(mem_dc);
+	ReleaseDC(MainWindow, window_dc);
+	return ok;
+}
+
 // No vertex/index buffer at all - the classic "one oversized triangle covers the whole viewport"
 // trick, driven purely by SV_VertexID.
 static char const PresentVertexShaderSource[] =
@@ -249,6 +291,7 @@ void Present_VisiblePage(void)
 	// No vsync wait (interval 0): this gets called once per small sub-rectangle Blit() into
 	// VisiblePage, dozens of times a frame - each call is a trivial texture upload plus a 3-vertex
 	// draw, and staying non-blocking is what avoids needing dirty-rect tracking or throttling.
+	g_PresentCalls++;
 	D3DSwapChain->Present(0, 0);
 }
 

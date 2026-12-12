@@ -451,7 +451,21 @@ void Interpolate_2X_Scale( GraphicBufferClass * source, GraphicViewPortClass * d
 #endif
 	if (source_locked) source->Unlock();
 	if (dest_locked) dest->Unlock();
-	if (dest == &SeenBuff) Show_Mouse();
+	if (dest == &SeenBuff) {
+		// Port fix (2026-12-12): a write into the visible page has to be handed to
+		// the window ourselves. Present_VisiblePage() normally only runs when
+		// something Blit()s into VisiblePage (WIN32LIB GBUFFER.H's Blit stubs) or
+		// when input is polled (KEY.CPP Fill_Buffer_From_System). This function
+		// copies with Asm_* straight into the viewport's memory, so without this
+		// the frame never reaches the screen. Hit by Map_Selection's campaign-map
+		// wipe animation (MAPSEL.CPP): after the score screen it "played" its ~70
+		// frames invisibly for 3-4 s (owner report: the game hangs there, every
+		// mission) before the interactive map loop's input polling presented the
+		// first frame. Same latent gap existed in Multi_Score_Presentation and the
+		// non-640 movie path of VQ_Call_Back (CONQUER.CPP).
+		Present_VisiblePage();
+		Show_Mouse();
+	}
 
 //BG	long *longptr = (long *)&PaletteInterpolationTable[0][0];
 //BG	Mono_Printf("Clock cycles: %08x\n",*longptr);

@@ -52,6 +52,98 @@ extern short StreamLowImpact;
 
 #include	"function.h"
 
+#ifdef WIN32
+// WIN32LIB/MISC/PRESENT_D3D.CPP; same ad-hoc declaration pattern KEY.CPP uses.
+void Present_VisiblePage_Throttled(void);
+#endif
+
+/*
+** RA_SCORETRACE (diagnostic, 2026-12-12). The owner reports that after the allied
+** casualties counter finishes its count-up the screen still "hangs" for a few
+** seconds and then continues (transient, not a permanent lock). Every draw path on
+** the score screen is now covered by a present (Animate_Score_Objs calls
+** Present_VisiblePage_Throttled at ~60 Hz; the Blit() stubs and the
+** Interpolate_2X_Scale hook present too), so this records phase-transition timings
+** plus a counter of Animate_Score_Objs invocations. Reading SCORETRACE.LOG after a
+** reproduction shows whether the seconds go by in a phase whose presents are not
+** reaching the window, in a genuinely long animation, or in a computation stall.
+** Set RA_SCORETRACE=1 in the environment and reproduce; the log is written to the
+** working directory. Inert (zero cost) when the variable is unset.
+*/
+static unsigned long long ScoreTraceTicks = 0;		// Animate_Score_Objs calls (both configs)
+
+#ifdef WIN32
+#include <windows.h>
+static bool ScoreTraceOn = false;
+static FILE *ScoreTraceLog = NULL;
+static unsigned long long ScoreTraceT0 = 0;
+
+static void ScoreTrace_Init(void) {
+	ScoreTraceOn		= (getenv("RA_SCORETRACE") != NULL);
+	ScoreTraceTicks		= 0;
+	ScoreTraceT0		= 0;
+	if (ScoreTraceOn && ScoreTraceLog != NULL) { fclose(ScoreTraceLog); ScoreTraceLog = NULL; }
+}
+
+static void ScoreTrace(char const *phase) {
+	if (!ScoreTraceOn) return;
+	if (ScoreTraceLog == NULL) {
+		ScoreTraceLog = fopen("SCORETRACE.LOG", "w");
+		if (ScoreTraceLog == NULL) { ScoreTraceOn = false; return; }
+	}
+	unsigned long long now = GetTickCount64();
+	if (ScoreTraceT0 == 0) ScoreTraceT0 = now;
+	fprintf(ScoreTraceLog, "t=%6llu ms  animticks=%llu  %s\n",
+		now - ScoreTraceT0, ScoreTraceTicks, phase);
+	fflush(ScoreTraceLog);
+}
+#else
+static inline void ScoreTrace_Init(void) {}
+static inline void ScoreTrace(char const *) {}
+#endif
+
+#ifdef WIN32
+// RA_SCORETRACE (diagnostic, 2026-12-12, phase 2): the phase timings showed the
+// post-Allied-casualties "freeze" window is exactly Do_GDI_Graph's NOD-bar loop
+// (75 iterations, ~3 s), yet every draw/present path is covered. These samples read
+// palette-index pixels straight out of VisibleGraphicBuffer - the very memory the
+// D3D presenter uploads - at the bar and the count-up number, so the log shows
+// whether the animation actually changes on-screen content during that window, and
+// Get_Present_Count() shows whether Present_VisiblePage ran at all.
+extern long Get_Present_Count(void);	// WIN32LIB/MISC/PRESENT_D3D.CPP
+extern bool Get_Window_Game_Sample(int const (*)[2], int, unsigned long *);
+
+static void ScoreTraceSample(char const * label, int i, int barx, int bary, int numy) {
+	if (!ScoreTraceOn) return;
+	if (VisibleGraphicBuffer == NULL) {
+		ScoreTrace("sample: VisibleGraphicBuffer is NULL");
+		return;
+	}
+	// Bar shapes in BAR3BHR/BAR3RHR.SHP are 242x16 buffer px (121x8 game px); sample
+	// left/middle/right of the bar, then two pixels inside the count-up number.
+	// idx = palette indices in VisibleGraphicBuffer (what the game drew);
+	// win = RGB of the same points as the real window displays them (PrintWindow).
+	int pts[5][2] = {
+		{ (barx +   4) * RESFACTOR, (bary + 4) * RESFACTOR },
+		{ (barx +  60) * RESFACTOR, (bary + 4) * RESFACTOR },
+		{ (barx + 119) * RESFACTOR, (bary + 4) * RESFACTOR },
+		{ 298 * RESFACTOR, (numy + 3) * RESFACTOR },
+		{ 301 * RESFACTOR, (numy + 3) * RESFACTOR },
+	};
+	int idx[5];
+	for (int k = 0; k < 5; k++) {
+		idx[k] = VisibleGraphicBuffer->Get_Pixel(pts[k][0], pts[k][1]);
+	}
+	unsigned long rgb[5] = { 0, 0, 0, 0, 0 };
+	bool wok = Get_Window_Game_Sample(pts, 5, rgb);
+	char b[256];
+	sprintf(b, "%s i=%d idx=(%d,%d,%d,%d,%d) win=%s(%06lx,%06lx,%06lx,%06lx,%06lx) pres=%ld",
+		label, i, idx[0], idx[1], idx[2], idx[3], idx[4],
+		wok ? "ok" : "FAIL", rgb[0], rgb[1], rgb[2], rgb[3], rgb[4], Get_Present_Count());
+	ScoreTrace(b);
+}
+#endif
+
 #define SCORETEXT_X		184
 #define SCORETEXT_Y		8
 #define CASUALTY_Y		88
@@ -397,6 +489,8 @@ void ScoreClass::Presentation(void)
 	sprintf(inter_pal, "SCORPAL1.PAL");
 #endif
 
+	ScoreTrace_Init();
+	ScoreTrace("Presentation: entry");
 	ControlQ = 0;
 	FontXSpacing = 0;
 	Map.Override_Mouse_Shape(MOUSE_NORMAL);
@@ -652,6 +746,7 @@ Keyboard->Clear();
 	Call_Back_Delay(6);
 
 	Set_Font_Palette(_redpal);
+	ScoreTrace("casualties graph: begin");
 #ifdef WIN32
 		Do_GDI_Graph(yellowptr, redptr, GKilled + CKilled, NKilled, 89);
 #else
@@ -661,6 +756,7 @@ Keyboard->Clear();
 		Do_GDI_Graph(yellowptr, redptr, GKilled + CKilled, NKilled, 89);
 	}
 #endif
+	ScoreTrace("casualties graph: end");
 
 	Set_Logic_Page(SeenBuff);
 
@@ -693,6 +789,7 @@ Keyboard->Clear();
 		Alloc_Object(new ScorePrintClass(TXT_SOVIET, _gditxx[indx], _bldgny[indx], _redpal));
 	}
 	Call_Back_Delay(7);
+	ScoreTrace("buildings graph: begin");
 #ifdef WIN32
 		Do_GDI_Graph(yellowptr, redptr, GBKilled + CBKilled, NBKilled, 137);
 #else
@@ -704,17 +801,22 @@ Keyboard->Clear();
 		Do_GDI_Graph(yellowptr, redptr, GBKilled + CBKilled, NBKilled, 137);
 	}
 #endif
+	ScoreTrace("buildings graph: end");
 
 #ifdef WIN32
 	// Wait for text printing to complete
+	ScoreTrace("still-updating wait: begin");
 	while (StillUpdating) {
 		Call_Back_Delay(1);
 	}
+	ScoreTrace("still-updating wait: end");
 #endif
 
 	Keyboard->Clear();
 
+	ScoreTrace("credits: begin");
 	if (!house) Show_Credits(house, _greenpal);
+	ScoreTrace("credits: end");
 	/*
 	** Hall of fame display and processing
 	*/
@@ -775,6 +877,7 @@ Keyboard->Clear();
 	** Now display the hall of fame
 	*/
 	Set_Logic_Page(SeenBuff);
+	ScoreTrace("hall of fame: begin");
 
 #ifdef WIN32
 	char maststr[NUMFAMENAMES*32];
@@ -802,6 +905,7 @@ Keyboard->Clear();
 	}
 #ifdef WIN32
 	// Wait for text printing to complete
+	ScoreTrace("hall of fame: text done");
 	while (StillUpdating) {
 		Call_Back_Delay(1);
 	}
@@ -813,7 +917,9 @@ Keyboard->Clear();
 
 	if (index < NUMFAMENAMES) {
 		pal = hallfame[index].side ? _redpal : _bluepal;
+		ScoreTrace("name input: begin");
 		Input_Name(hallfame[index].name, HALLFAME_X, HALLFAME_Y + (index*8), pal);
+		ScoreTrace("name input: end");
 
 		file.Open(WRITE);
 		for (int i = 0; i < NUMFAMENAMES; i++) {
@@ -823,10 +929,13 @@ Keyboard->Clear();
 	} else {
 		Alloc_Object(new ScorePrintClass(TXT_CLICK_CONTINUE, 149, 190, _yellowpal));
 		ControlQ = false;
+		ScoreTrace("wait click: begin");
 		Cycle_Wait_Click();
+		ScoreTrace("wait click: end");
 	}
 
 	Keyboard->Clear();
+	ScoreTrace("Presentation: exit");
 
 /* get rid of all the animating objects */
 	for (int i = 0; i < MAXSCOREOBJS; i++) if (ScoreObjs[i]) {
@@ -1075,6 +1184,8 @@ void ScoreClass::Do_GDI_Graph(void const * yellowptr, void const * redptr, int g
 	maxval = max(gdikilled, nodkilled);
 	if (!maxval) maxval=1;
 
+	{ char b[160]; sprintf(b, "Do_GDI_Graph: entry ypos=%d gkilled=%d nkilled=%d -> gdibar=%d nodbar=%d yellowptr=%p redptr=%p", ypos, gkilled, nkilled, gdikilled, nodkilled, yellowptr, redptr); ScoreTrace(b); }
+
 	// Draw the white-flash shape on the hidpage
 	Set_Logic_Page(HidPage);
 	HidPage.Fill_Rect(0, 0, 124*RESFACTOR, 9*RESFACTOR, TBLACK);
@@ -1102,6 +1213,9 @@ void ScoreClass::Do_GDI_Graph(void const * yellowptr, void const * redptr, int g
 		}
 
 		Count_Up_Print("%d", (i*gkilled) / maxval, gkilled, 297, ypos+2);
+#ifdef WIN32
+		if ((i % 5) == 0) ScoreTraceSample("GDI", i, xpos, ypos, ypos+2);
+#endif
 //BG		if (!Keyboard->Check()) {
 #ifdef WIN32
 			Play_Sample(Beepy6, 255, Options.Normalize_Volume(150));
@@ -1119,6 +1233,7 @@ void ScoreClass::Do_GDI_Graph(void const * yellowptr, void const * redptr, int g
 #endif
 	Count_Up_Print("%d", gkilled, gkilled, 297, ypos+ 2);
 /*BG	if (!Keyboard->Check()) */ Call_Back_Delay(40);
+	{ char b[64]; sprintf(b, "Do_GDI_Graph: GDI bar done (ypos=%d)", ypos); ScoreTrace(b); }
 
 #ifdef WIN32
 	Set_Font_Palette(house ? _bluepal : _redpal);
@@ -1141,6 +1256,9 @@ void ScoreClass::Do_GDI_Graph(void const * yellowptr, void const * redptr, int g
 		}
 
 		Count_Up_Print("%d", (i*nkilled) / maxval, nkilled, 297, ypos+14);
+#ifdef WIN32
+		if ((i % 5) == 0) ScoreTraceSample("NOD", i, xpos, ypos+12, ypos+14);
+#endif
 //BG		if (!Keyboard->Check()) {
 #ifdef WIN32
 			Play_Sample(Beepy6, 255, Options.Normalize_Volume(150));
@@ -1164,6 +1282,7 @@ void ScoreClass::Do_GDI_Graph(void const * yellowptr, void const * redptr, int g
 	CC_Draw_Shape(   redptr, nodkilled, xpos*RESFACTOR, (ypos+12)*RESFACTOR, WINDOW_MAIN, SHAPE_WIN_REL, 0, 0);
 	Count_Up_Print("%d", nkilled, nkilled, 297, ypos+14);
 /*BG	if (!Keyboard->Check()) */ Call_Back_Delay(40);
+	{ char b[64]; sprintf(b, "Do_GDI_Graph: NOD bar done (ypos=%d)", ypos); ScoreTrace(b); }
 }
 
 
@@ -1722,6 +1841,23 @@ void Call_Back_Delay(int time)
 			callbackcd = TIMER_SECOND/4;
 		}
 		Animate_Score_Objs();
+#ifdef WIN32
+		/*
+		** Port fix (2026-12-12): pump the window's message queue while the score
+		** screen's blocking waits run. The DOS original drew straight into video
+		** memory and never needed a pump here; under the Win32 window + D3D11
+		** presenter, a multi-second queue starvation makes Windows mark the window
+		** "Not Responding" (owner saw the spinner) and the displayed image stop
+		** updating even though Present_VisiblePage() keeps running (SCORETRACE
+		** 2026-12-12: 183 presents during the casualties-bar window, window
+		** pixels byte-identical the whole time). The bar loops only poll
+		** Keyboard->Down() = GetAsyncKeyState, which does not pump, and Westwood's
+		** own pump (Keyboard->Check()) is commented out with //BG in the original.
+		** Check() drains the queue via Message_Loop() and peeks without consuming,
+		** so key handling stays exactly as shipped.
+		*/
+		Keyboard->Check();
+#endif
 	} while (cd);
 	StreamLowImpact = false;
 }
@@ -1729,6 +1865,7 @@ void Call_Back_Delay(int time)
 
 void Animate_Score_Objs()
 {
+	ScoreTraceTicks++;
 #ifdef WIN32
 	StillUpdating = false;
 		/*
@@ -1745,6 +1882,22 @@ void Animate_Score_Objs()
 			ScoreObjs[i]->Update();
 		}
 	}
+#ifdef WIN32
+	// Port fix (2026-12-12): the score screen's animated graphs (Do_GDI_Graph's
+	// casualties + buildings bars, the count-up numbers, credits, hall of fame,
+	// name input) draw straight into SeenBuff/VisiblePage memory via
+	// CC_Draw_Shape / Print, and Present_VisiblePage() only hooks the Blit()
+	// stubs (GBUFFER.H) - so between the end-of-bar white-flash blits nothing
+	// reached the window and the screen sat frozen for the whole (3-8 s) graph
+	// animation even though the game "played" it (owner report: the post-score
+	// freeze is "bei casualties"). Animate_Score_Objs runs on every
+	// Call_Back_Delay iteration of every score-screen animation (and in
+	// Input_Name), so presenting here - throttled to ~60 Hz - restores the
+	// original behavior, where SeenBuff *was* the display memory and every
+	// draw was visible immediately. Same un-presented-write class as pitfalls
+	// section 28 (Map_Selection wipe), different draw path.
+	Present_VisiblePage_Throttled();
+#endif
 }
 
 char *Int_Print(int a)
