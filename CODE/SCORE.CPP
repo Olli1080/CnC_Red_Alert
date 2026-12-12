@@ -142,6 +142,73 @@ static void ScoreTraceSample(char const * label, int i, int barx, int bary, int 
 		wok ? "ok" : "FAIL", rgb[0], rgb[1], rgb[2], rgb[3], rgb[4], Get_Present_Count());
 	ScoreTrace(b);
 }
+
+/*
+** RA_SCORETEST (permanent reproducer, 2026-12-12, owner's suggestion): a probe that
+** reproduces the score screen without playing a mission, so score-screen regressions
+** never need an owner play-through again. ScoreClass::ScoreTest_Run (end of this file)
+** drives the casualty-bar animation; while its bar loops run, the ScoreTest_Sample
+** calls below probe the real window with PrintWindow RGB samples - the same mechanism
+** that root-caused the 2026-12-12 freeze: the game drew and presented ~60 Hz while
+** the window stayed byte-identical (message-queue starvation, pitfalls #30). The
+** number of samples in which the window's pixels actually changed is what the test
+** grades on: the freeze signature is "every window sample byte-identical", so that
+** count stays 0 when the bug is back. Inert (zero cost) unless ScoreTest_Run opened
+** SCORETEST.LOG.
+*/
+static FILE *ScoreTestLog = NULL;
+static unsigned long long ScoreTestT0 = 0;
+static unsigned long ScoreTestPrevRgb[5] = { 0, 0, 0, 0, 0 };
+static bool ScoreTestPrevValid = false;
+static int ScoreTestWindowChanges = 0;
+
+static void ScoreTest(char const *msg) {
+	if (ScoreTestLog == NULL) return;
+	unsigned long long now = GetTickCount64();
+	if (ScoreTestT0 == 0) ScoreTestT0 = now;
+	fprintf(ScoreTestLog, "t=%6llu ms  %s\n", now - ScoreTestT0, msg);
+	fflush(ScoreTestLog);
+}
+
+// Same sample points as ScoreTraceSample (bar left/middle/right + two pixels inside
+// the count-up number); logged to SCORETEST.LOG. Also counts how often the window's
+// displayed pixels change between consecutive samples (liveness counter).
+static void ScoreTest_Sample(char const * label, int i, int barx, int bary, int numy) {
+	if (ScoreTestLog == NULL) return;
+	if (VisibleGraphicBuffer == NULL) {
+		ScoreTest("sample: VisibleGraphicBuffer is NULL");
+		return;
+	}
+	int pts[5][2] = {
+		{ (barx +   4) * RESFACTOR, (bary + 4) * RESFACTOR },
+		{ (barx +  60) * RESFACTOR, (bary + 4) * RESFACTOR },
+		{ (barx + 119) * RESFACTOR, (bary + 4) * RESFACTOR },
+		{ 298 * RESFACTOR, (numy + 3) * RESFACTOR },
+		{ 301 * RESFACTOR, (numy + 3) * RESFACTOR },
+	};
+	int idx[5];
+	for (int k = 0; k < 5; k++) {
+		idx[k] = VisibleGraphicBuffer->Get_Pixel(pts[k][0], pts[k][1]);
+	}
+	unsigned long rgb[5] = { 0, 0, 0, 0, 0 };
+	bool wok = Get_Window_Game_Sample(pts, 5, rgb);
+	char b[256];
+	sprintf(b, "%s i=%d idx=(%d,%d,%d,%d,%d) win=%s(%06lx,%06lx,%06lx,%06lx,%06lx) pres=%ld",
+		label, i, idx[0], idx[1], idx[2], idx[3], idx[4],
+		wok ? "ok" : "FAIL", rgb[0], rgb[1], rgb[2], rgb[3], rgb[4], Get_Present_Count());
+	ScoreTest(b);
+	if (wok) {
+		if (ScoreTestPrevValid) {
+			bool changed = false;
+			for (int k = 0; k < 5; k++) {
+				if (rgb[k] != ScoreTestPrevRgb[k]) { changed = true; break; }
+			}
+			if (changed) ScoreTestWindowChanges++;
+		}
+		for (int k = 0; k < 5; k++) ScoreTestPrevRgb[k] = rgb[k];
+		ScoreTestPrevValid = true;
+	}
+}
 #endif
 
 #define SCORETEXT_X		184
@@ -1214,7 +1281,10 @@ void ScoreClass::Do_GDI_Graph(void const * yellowptr, void const * redptr, int g
 
 		Count_Up_Print("%d", (i*gkilled) / maxval, gkilled, 297, ypos+2);
 #ifdef WIN32
-		if ((i % 5) == 0) ScoreTraceSample("GDI", i, xpos, ypos, ypos+2);
+		if ((i % 5) == 0) {
+			ScoreTraceSample("GDI", i, xpos, ypos, ypos+2);
+			ScoreTest_Sample("GDI", i, xpos, ypos, ypos+2);
+		}
 #endif
 //BG		if (!Keyboard->Check()) {
 #ifdef WIN32
@@ -1257,7 +1327,10 @@ void ScoreClass::Do_GDI_Graph(void const * yellowptr, void const * redptr, int g
 
 		Count_Up_Print("%d", (i*nkilled) / maxval, nkilled, 297, ypos+14);
 #ifdef WIN32
-		if ((i % 5) == 0) ScoreTraceSample("NOD", i, xpos, ypos+12, ypos+14);
+		if ((i % 5) == 0) {
+			ScoreTraceSample("NOD", i, xpos, ypos+12, ypos+14);
+			ScoreTest_Sample("NOD", i, xpos, ypos+12, ypos+14);
+		}
 #endif
 //BG		if (!Keyboard->Check()) {
 #ifdef WIN32
@@ -2088,3 +2161,202 @@ void ScoreClass::Init(void)
 	RealTime = 0;
 	ChangingGun = 0;
 }
+
+#ifdef WIN32
+/***********************************************************************************************
+ * ScoreClass::ScoreTest_Run -- RA_SCORETEST self-test entry point.                             *
+ *                                                                                             *
+ *    Triggered by the RA_SCORETEST environment variable; called from Main_Game right after    *
+ *    Init_Game (same pattern as RA_WINTEST / RA_MOVIE_TEST). Reproduces the score screen's    *
+ *    casualty-bar animation without playing a mission: loads a scenario (Do_GDI_Graph reads   *
+ *    PlayerPtr->Class->House), sets up the score screen's WIN32 prerequisites the same way    *
+ *    Presentation() does (pseudo page, bar shapes, background + score palette, score font),   *
+ *    then runs the real Do_GDI_Graph with the owner's round-3 casualty values (gkilled=1,     *
+ *    nkilled=18 -> via the maxval<20 path: 5- and 90-frame bars; the long NOD-bar loop is     *
+ *    exactly where the 2026-12-12 freeze appeared). While the bars animate, ScoreTest_Sample  *
+ *    probes the real window (PrintWindow RGB) every 5 iterations and counts how often the     *
+ *    window's pixels actually changed. Graded numerically (the owner cannot read images):     *
+ *      (a) the bar/number pixels in VisibleGraphicBuffer changed - the game drew;             *
+ *      (b) the window's NOD-bar pixel differs from the pre-graph baseline - the final frame   *
+ *          reached the window (a frozen window would still show the baseline);                *
+ *      (c) the window's pixels changed at least 3 times during the loops - live updates;      *
+ *          message-queue starvation (pitfalls #30) freezes them while the game keeps          *
+ *          drawing and presenting, which is exactly what the owner saw.                       *
+ *    Logs to SCORETEST.LOG in the working directory. Exit codes: 0 = pass, 1 = (a) failed,    *
+ *    2 = (b) failed, 3 = (c) failed / inconclusive, 4 = setup failed, 5 = assets failed.      *
+ *                                                                                             *
+ *    Arm with:  .\scripts\runtest.ps1 run -SetEnv RA_SCORETEST=1                             *
+ ***********************************************************************************************/
+int ScoreClass::ScoreTest_Run(void)
+{
+	FILE * log = fopen("SCORETEST.LOG", "w");
+	if (log == NULL) {
+		return 4;
+	}
+	ScoreTestLog = log;
+	ScoreTestT0 = 0;
+	ScoreTestPrevValid = false;
+	ScoreTestPrevRgb[0] = ScoreTestPrevRgb[1] = ScoreTestPrevRgb[2] = ScoreTestPrevRgb[3] = ScoreTestPrevRgb[4] = 0;
+	ScoreTestWindowChanges = 0;
+
+	fprintf(log, "RA_SCORETEST: score-screen casualty-bar reproducer\n");
+	fprintf(log, "purpose: reproduce the 2026-12-12 post-casualties freeze (message-queue\n");
+	fprintf(log, "starvation in Call_Back_Delay, pitfalls #30) without playing a mission.\n");
+
+	// All locals declared up front; single exit at the bottom (no goto over
+	// initialized declarations).
+	int result = 4;
+	int house = 0;
+	GraphicBufferClass *pseudo = NULL;
+	void const *yellowptr = NULL;
+	void const *redptr = NULL;
+	void *oldfont = NULL;
+	int pts[3][2];
+	unsigned long base_rgb[3] = { 0, 0, 0 };
+	unsigned long end_rgb[3] = { 0, 0, 0 };
+	int base_idx[3] = { 0, 0, 0 };
+	int end_idx[3] = { 0, 0, 0 };
+
+	/*
+	** Do_GDI_Graph reads PlayerPtr->Class->House, so load a scenario; Read_Scenario
+	** is the proven non-blocking path (WinTest_Mission2 uses it - Start_Scenario
+	** would block on briefing UI). SCG02EA.INI is an Allied mission, i.e. the same
+	** side of the graph the owner's freeze happened in.
+	*/
+	GameActive = true;
+	Session.Type = GAME_NORMAL;
+	Scen.Set_Scenario_Name("SCG02EA.INI");
+	if (!Read_Scenario(Scen.ScenarioName)) {
+		fprintf(log, "FAIL: Read_Scenario(\"%s\") returned false\n", Scen.ScenarioName);
+	} else if (PlayerPtr == NULL || !PlayerPtr->Class.Is_Valid()) {
+		fprintf(log, "FAIL: PlayerPtr/Class null after Read_Scenario\n");
+	} else {
+		house = (PlayerPtr->Class->House == HOUSE_USSR || PlayerPtr->Class->House == HOUSE_UKRAINE);
+		fprintf(log, "scenario loaded: %s, player house=%d (house flag=%d)\n",
+			Scen.ScenarioName, PlayerPtr->Class->House, house);
+		Options.Set();
+
+		/*
+		** WIN32 score-screen prerequisites, mirroring Presentation(): pseudo page
+		** for the double-buffered bar draw, bar shapes, beeps, background + score
+		** palette, score font (Count_Up_Print prints with whatever font is set).
+		*/
+		pseudo = PseudoSeenBuff = new GraphicBufferClass(SeenBuff.Get_Width(), SeenBuff.Get_Height(), (void *)NULL);
+		yellowptr = MFCD::Retrieve("BAR3BHR.SHP");
+		redptr = MFCD::Retrieve("BAR3RHR.SHP");
+		Beepy6 = MFCD::Retrieve("BEEPY6.AUD");
+		if (yellowptr == NULL || redptr == NULL) {
+			fprintf(log, "FAIL: bar shapes unreachable (yellow=%p red=%p)\n", yellowptr, redptr);
+			result = 5;
+		} else {
+			Load_Title_Screen(ScreenNames[house], &HidPage, ScorePalette);
+			Increase_Palette_Luminance(ScorePalette, 30, 30, 30, 63);
+			HidPage.Blit(SeenPage);
+			HidPage.Blit(*PseudoSeenBuff);
+			ScorePalette.Set();
+			Set_Font_Palette(house ? _redpal : _bluepal);
+			oldfont = Set_Font(ScoreFontPtr);
+			fprintf(log, "score screen set up: background=%s bars yellow=%p red=%p beepy6=%p\n",
+				ScreenNames[house], yellowptr, redptr, Beepy6);
+
+			/*
+			** Baseline window state before the graph - the "frozen" reference. If
+			** window updates ever stop (the bug), the end state equals these values.
+			*/
+			pts[0][0] = (174 +  60) * RESFACTOR;  pts[0][1] = (89 +  4) * RESFACTOR;	// GDI bar middle
+			pts[1][0] = (174 +  60) * RESFACTOR;  pts[1][1] = (89 + 12 + 4) * RESFACTOR;	// NOD bar middle
+			pts[2][0] = 299 * RESFACTOR;          pts[2][1] = (89 + 14 + 3) * RESFACTOR;	// NOD count-up number
+			bool wok = Get_Window_Game_Sample(pts, 3, base_rgb);
+			if (!wok) {
+				fprintf(log, "FAIL: Get_Window_Game_Sample baseline failed (window not ready?)\n");
+			} else {
+				for (int k = 0; k < 3; k++) {
+					base_idx[k] = VisibleGraphicBuffer->Get_Pixel(pts[k][0], pts[k][1]);
+				}
+				fprintf(log, "baseline: idx=(%d,%d,%d) win=(%06lx,%06lx,%06lx)\n",
+					base_idx[0], base_idx[1], base_idx[2], base_rgb[0], base_rgb[1], base_rgb[2]);
+
+				/*
+				** Run the real casualty-bar animation - the exact code path of the
+				** freeze. Owner's round-3 values: 1 GDI kill, 18 NOD kills; with
+				** maxval=18 < 20 the Do_GDI_Graph shortcut applies -> 5- and
+				** 90-frame bars (the long NOD loop is the freeze window).
+				*/
+				GKilled = 1;
+				NKilled = 18;
+				CKilled = 0;
+				fprintf(log, "running Do_GDI_Graph(gkilled=1, nkilled=18, ypos=89)...\n");
+				fflush(log);
+				Do_GDI_Graph(yellowptr, redptr, GKilled + CKilled, NKilled, 89);
+				fprintf(log, "Do_GDI_Graph returned; live window changes during the loops: %d\n",
+					ScoreTestWindowChanges);
+
+				/*
+				** Grade, numerically (the owner cannot read images).
+				*/
+				result = 3;	// default: inconclusive
+
+				// (a) the buffer actually changed at the bar/number points
+				for (int k = 0; k < 3; k++) {
+					end_idx[k] = VisibleGraphicBuffer->Get_Pixel(pts[k][0], pts[k][1]);
+				}
+				bool buffer_changed = false;
+				for (int k = 0; k < 3; k++) {
+					if (end_idx[k] != base_idx[k]) buffer_changed = true;
+				}
+				if (!buffer_changed) {
+					fprintf(log, "FAIL (a): buffer pixels did not change - the bars were not drawn\n");
+					goto done;
+				}
+				fprintf(log, "check (a) ok: buffer changed (idx now (%d,%d,%d))\n",
+					end_idx[0], end_idx[1], end_idx[2]);
+
+				// (b) the window's NOD-bar pixel differs from the baseline: the final
+				// frame reached the window (a frozen window still shows the baseline)
+				wok = Get_Window_Game_Sample(pts, 3, end_rgb);
+				if (!wok) {
+					fprintf(log, "FAIL: final Get_Window_Game_Sample failed\n");
+					goto done;
+				}
+				fprintf(log, "final:   win=(%06lx,%06lx,%06lx)\n",
+					end_rgb[0], end_rgb[1], end_rgb[2]);
+				int dr = (int)((end_rgb[1] >> 16) & 0xFF) - (int)((base_rgb[1] >> 16) & 0xFF); if (dr < 0) dr = -dr;
+				int dg = (int)((end_rgb[1] >>  8) & 0xFF) - (int)((base_rgb[1] >>  8) & 0xFF); if (dg < 0) dg = -dg;
+				int db = (int)((end_rgb[1]      ) & 0xFF) - (int)((base_rgb[1]      ) & 0xFF); if (db < 0) db = -db;
+				int maxdelta = max(dr, max(dg, db));
+				if (maxdelta < 24) {
+					fprintf(log, "FAIL (b): window stale - NOD bar pixel delta vs baseline is %d (< 24)\n", maxdelta);
+					goto done;
+				}
+				fprintf(log, "check (b) ok: window shows the final bars (NOD-bar delta %d)\n", maxdelta);
+
+				// (c) the window updated live during the animation: the freeze
+				// signature is "every window sample byte-identical while the game
+				// keeps drawing and presenting"
+				if (ScoreTestWindowChanges < 3) {
+					fprintf(log, "FAIL (c): window frozen during the bar loops - only %d live change(s)\n",
+						ScoreTestWindowChanges);
+					goto done;
+				}
+				fprintf(log, "check (c) ok: window updated live %d times during the bar loops\n",
+					ScoreTestWindowChanges);
+
+				fprintf(log, "PASS: casualty bars drawn, window updated live, final frame presented\n");
+				result = 0;
+			}
+		}
+	}
+
+done:
+	if (oldfont != NULL) {
+		Set_Font(oldfont);
+	}
+	if (pseudo != NULL) {
+		delete pseudo;
+		PseudoSeenBuff = NULL;
+	}
+	ScoreTestLog = NULL;
+	fclose(log);
+	return result;
+}
+#endif	// WIN32

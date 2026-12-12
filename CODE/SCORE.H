@@ -61,6 +61,9 @@ class ScoreClass {
 
 		void Init(void);
 		void Presentation(void);
+#ifdef WIN32
+		int ScoreTest_Run(void);		// RA_SCORETEST self-test entry point (see SCORE.CPP)
+#endif
 
 		/*
 		**	File I/O.

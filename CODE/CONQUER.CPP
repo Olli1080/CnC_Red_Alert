@@ -619,6 +619,17 @@ void Main_Game(int argc, char * argv[])
 	if (getenv("RA_MIXPROBE")) {
 		exit(MixProbe_Run());
 	}
+
+	/*
+	** Env-gated score-screen reproducer (RA_SCORETEST): jumps straight to the score
+	** screen's casualty-bar animation (the owner-reported 2026-12-12 freeze window)
+	** and grades it numerically - window probes via PrintWindow, no owner play-through
+	** needed. Logs to SCORETEST.LOG; exit 0 = pass. See ScoreClass::ScoreTest_Run in
+	** SCORE.CPP.
+	*/
+	if (getenv("RA_SCORETEST")) {
+		exit(Score.ScoreTest_Run());
+	}
 #endif
 
 	/*
