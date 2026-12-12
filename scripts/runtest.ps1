@@ -39,7 +39,11 @@ param(
     [string]$CdbScript = '',     # optional cdb command file; default = run to first stop, print stack
     [string]$GameArgs = '-CD.',  # command line for redalert.exe; -CD. = search the working dir for game data (no real CD)
 
-    [switch]$KeepRunning         # 'run' only: do not kill the game if it is still alive at the timeout
+    [switch]$KeepRunning,        # 'run' only: do not kill the game if it is still alive at the timeout
+
+    # Environment variables to set for the launched game, as "KEY=VALUE" strings. Used to
+    # arm the env-gated diagnostics (RA_SCORETRACE, RA_WINTEST, RA_MOVIE_TEST, RA_MIXPROBE, ...).
+    [string[]]$SetEnv = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -109,8 +113,21 @@ function Do-Deploy {
     }
 }
 
+function Set-GameEnv {
+    # Start-Process (and cdb, which spawns the debuggee) inherit this process's environment,
+    # so arming a diagnostic is just setting $env:KEY here before launch.
+    foreach ($kv in $SetEnv) {
+        $idx = $kv.IndexOf('=')
+        if ($idx -lt 1) { throw ("-SetEnv entry must be KEY=VALUE, got: {0}" -f $kv) }
+        $k = $kv.Substring(0, $idx); $v = $kv.Substring($idx + 1)
+        Set-Item -Path ("Env:" + $k) -Value $v
+        Write-Host ("env {0}={1}" -f $k, $v)
+    }
+}
+
 function Do-Run {
     Do-Deploy
+    Set-GameEnv
     Get-Process redalert -ErrorAction SilentlyContinue | Stop-Process -Force
     $p = Start-Process -FilePath (Join-Path $TestDir 'redalert.exe') -ArgumentList $GameArgs -WorkingDirectory $TestDir -PassThru
     $exited = $p.WaitForExit($TimeoutSec * 1000)
@@ -135,6 +152,7 @@ function Do-Debug {
         Set-Content -Path $CdbScript -Encoding ASCII -Value @('.lines', 'g', '.echo ==STOPPED', '.exr -1', 'k 25', 'q')
     }
     $log = Join-Path $TestDir 'cdb.log'
+    Set-GameEnv   # the debuggee inherits cdb's environment, so arm diagnostics before this
     $args = @('-G', '-o', '-y', (Join-Path $BuildDir ("CODE\{0}" -f $Config)), '-cf', $CdbScript, (Join-Path $TestDir 'redalert.exe'), $GameArgs)
     $p = Start-Process -FilePath $Cdb -ArgumentList $args -WorkingDirectory $TestDir -RedirectStandardOutput $log -NoNewWindow -PassThru
     if (-not $p.WaitForExit($TimeoutSec * 1000)) {
