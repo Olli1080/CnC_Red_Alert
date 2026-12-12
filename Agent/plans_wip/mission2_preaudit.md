@@ -213,6 +213,13 @@ correct house.**
 - **Win design + team decode** (`SCG02EA.INI`): the `trks` team = house ENGLAND, `IsSuicide`
   (code=2), 3×TRUK, mission list `MOVE wp1→wp2→wp3→wp4→wp25`. The `win` trigger =
   `LEAVES_MAP(team raw 0 = trks)` → `WIN`. `trks` is the only team the `win` trigger watches.
+- **The `trks` team OBJECT is autocreated by the house AI, not by the scenario load** (confirmed
+  empirically 2026-12-12 by the `RA_WINTEST` self-test, see below): `Read_Scenario` loads the team
+  *type*, but no `TeamClass` instance exists yet. `HouseClass::AI` autocreates it via
+  `Suggested_New_Team()`→`TeamTypeClass::Create_One_Of()` once the per-house `TeamTime` timer
+  expires (`HOUSE.CPP:1052-1060`; initialized to `Rule.TeamDelay` = 0.6 minutes, `HOUSE.CPP:636`,
+  `RULES.CPP:130`). Observed: convoy spawned at logic frame ~22500 of an unpaced headless run.
+  Anything testing the convoy must wait for the team to appear instead of assuming it at load.
 - **wp25 is genuinely off-radar**: cell encoding `X = cell & 0x7F`, `Y = (cell>>7) & 0x7F`
   (`DEFINES.H:540-560`/`INLINE.H`) → wp25 = 11472 = **(80, 89)**. The map radar is
   `X=43 Y=44 Width=50 Height=42` → in-radar Y ∈ [44, 86). wp25's Y=89 is 3 cells below the
@@ -270,10 +277,15 @@ correct house.**
 ### Residual risk — now playtest-only
 The data-driven unknowns listed here earlier are resolved: mission 2's theater, objects,
 triggers and map are all known and statically clean, and the convoy win-condition (point 4)
-is now fully traced through original, x64-safe code (see above). What remains unverified is
-runtime behavior only (first snow-theater *gameplay* with M2's object mix, the convoy
-actually driving off-map in play, the tripwire chains, mid-mission save/load flow) — i.e.
-exactly what the owner's playtest will cover. The watch list below is reduced accordingly.
+is now fully traced through original, x64-safe code (see above) **and empirically verified
+headlessly**: the permanent `RA_WINTEST` self-test (`WinTest_Mission2` in `CODE/CONQUER.CPP`,
+run 2026-12-12) loaded `SCG02EA.INI`, let the game run its own logic loop, and reached
+`PlayerWins` — convoy autocreated at frame ~22500, trucks left the map one by one
+(`IsLeaveMap`, members 3→2→1→0, frames 24430-24569), team disband sprung `LEAVES_MAP`,
+`TACTION_WIN` → `IsToWin` at frame 24570, `PlayerWins` at 24595 (`WINTEST.LOG`). What
+remains unverified is *interactive* behavior only (first snow-theater gameplay with M2's
+object mix as seen/rendered by a player, the tripwire chains, mid-mission save/load flow) —
+i.e. what the owner's playtest will cover. The watch list below is reduced accordingly.
 
 ## Playtest watch list (for the owner's mission-2 run)
 1. **Mission load** (briefing -> first gameplay frame): a crash here points at
@@ -287,12 +299,14 @@ exactly what the owner's playtest will cover. The watch list below is reduced ac
    deep-dive below): data, types, shape and the whole heal code path are present and
    x64-safe. Watch only whether it renders/heals/voices correctly in play. Everything
    else M2 spawns was already on the map in M1.
-4. **Convoy win condition** — **resolved statically (point 4)**: the full
-   `LEAVES_MAP → WIN` chain is traced and x64-safe (see the convoy deep-dive above); the
-   win reads `HOUSE_GREECE` = the player via the 1-byte `HousesType` union alias. Watch
-   only whether the convoy actually drives off-map and the win sprong in play; also the
-   `amcv` MCV team + `Action=MCV` start movie (stubbed). If the mission can't be won, this
-   is still the first place to look.
+4. **Convoy win condition** — **resolved statically (point 4) AND empirically**: the full
+   `LEAVES_MAP → WIN` chain is traced, x64-safe, and the headless `RA_WINTEST` self-test
+   reproduced it end-to-end (convoy out, team disband, `TACTION_WIN`, `PlayerWins` — see the
+   residual-risk section above). Note the convoy team is autocreated by the house AI ~12 min
+   of logic frames after load, not at scenario load. Playtest watch is now only the visual
+   side (convoy driving off-map as rendered) plus the `amcv` MCV team + `Action=MCV` start
+   movie (stubbed). If the mission can't be won in play, re-run `RA_WINTEST` first to split
+   engine-vs-playtest.
 5. **Tripwire chains**: destroying the `trip`/`trp2`-tagged structures force-fires the
    `det`/`det2` `DESTROY_OBJECT` triggers (V19 demolition). Note if a chain misfires.
 6. **Triggers / mission scripting**: the 25-minute countdown (`ctdn` SET_TIMER 250),

@@ -188,6 +188,303 @@ void TEN_Call_Back(void);
 void MPATH_Call_Back(void);
 #endif	// MPATH
 
+void Init_Random(void);			// defined in INIT.CPP; deliberately not declared in any header
+
+/***************************************************************************
+ * WinTest_Mission2 -- env-gated headless self-test for the mission-2 win chain. *
+ *                                                                             *
+ *   Triggered by the RA_WINTEST environment variable; called from Main_Game   *
+ *   right after Init_Game. Loads SCG02EA.INI ("Five to one") via              *
+ *   Read_Scenario directly -- deliberately bypassing Start_Scenario's          *
+ *   briefing movies and its Restate_Mission message box, which would both      *
+ *   block on user input in a headless run. Read_Scenario does the full         *
+ *   game-state setup on its own (Clear_Scenario + INI + Fill_In_Data).         *
+ *                                                                             *
+ *   The test then runs the game's own logic loop (Logic.AI + Messages.Manage  *
+ *   + Queue_AI + Call_Back, the same per-frame order as Main_Loop minus        *
+ *   input/rendering) until the player wins. Mission 2's win is the convoy-     *
+ *   escape chain: the trks team (3x TRUK, house ENGLAND, IsSuicide) moves      *
+ *   wp1->wp2->wp3->wp4->wp25; wp25 is off-radar, so the trucks leave the map  *
+ *   (UnitClass::Edge_Of_World_AI sets IsLeaveMap + deletes them), the team     *
+ *   disbands and springs TEVENT_LEAVES_MAP on the 'win' trigger (TACTION_WIN,  *
+ *   data -255 -> HOUSE_GREECE via the 1-byte HousesType alias) ->              *
+ *   Flag_To_Win -> PlayerWins. Full static trace:                              *
+ *   Agent/plans_wip/mission2_preaudit.md (point 4). This test is the            *
+ *   empirical confirmation that the x64 port reproduces that chain.             *
+ *                                                                             *
+ *   Two harness-side deviations from real play, both to keep the test focused  *
+ *   on the win chain and not at the mercy of the random Soviet AI:             *
+ *   - The convoy and every player (Greece) unit are made invulnerable via the  *
+ *     engine's own IronCurtainCountDown mechanism -- the same field the         *
+ *     Invulnerable team mission sets (TEAM.CPP:2894); while > 0 it fully        *
+ *     blocks TechnoClass::Take_Damage (TECHNO.CPP:3807). Without this, random  *
+ *     attacks could destroy the convoy or the player's six starting infantry    *
+ *     (5x E1 + 1x MEDI) for reasons unrelated to the win chain.                 *
+ *   - No player input at all: the scenario's own AI, triggers and houses run    *
+ *     unmodified.                                                                *
+ *                                                                             *
+ *   Logs to WINTEST.LOG in the working directory; the return value becomes     *
+ *   the process exit code:                                                     *
+ *     0 = win chain verified (PlayerWins reached)                              *
+ *     2 = PlayerLoses reached (should not happen with the convoy escaping)     *
+ *     3 = frame cap reached without a result                                   *
+ *     4 = scenario could not be loaded                                         *
+ *     5 = 'trks' team type not found in the loaded scenario                   *
+ ***************************************************************************/
+/*
+** TeamClass::Member is private, so walk the unit heaps instead: every FootClass
+** carries its team in the public FootClass::Team CCPtr (FOOT.H:198), which
+** TeamClass::Add/Remove maintain (TEAM.CPP:915 / :1116). TRUK is a Unit, the
+** player's starting force is Infantry, so those two heaps cover everything.
+*/
+static int WinTest_CountMembers(TeamClass * team)
+{
+	int n = 0;
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass * u = Units.Ptr(i);
+		if (u->IsActive && u->Team == team) {
+			n++;
+		}
+	}
+	for (int i = 0; i < Infantry.Count(); i++) {
+		InfantryClass * p = Infantry.Ptr(i);
+		if (p->IsActive && p->Team == team) {
+			n++;
+		}
+	}
+	return(n);
+}
+
+static TeamClass * WinTest_FindTeam(TeamTypeClass * type)
+{
+	for (int i = 0; i < Teams.Count(); i++) {
+		TeamClass * t = Teams.Ptr(i);
+		if (t->Class == type) {
+			return(t);
+		}
+	}
+	return(NULL);
+}
+
+static void WinTest_Invulnerable(TeamClass * team, HouseClass * player)
+{
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass * u = Units.Ptr(i);
+		if (u->IsActive && (player != NULL && u->House == player
+				|| (team != NULL && u->Team == team))) {
+			u->IronCurtainCountDown = 1000000;
+		}
+	}
+	for (int i = 0; i < Infantry.Count(); i++) {
+		InfantryClass * p = Infantry.Ptr(i);
+		if (p->IsActive && (player != NULL && p->House == player
+				|| (team != NULL && p->Team == team))) {
+			p->IronCurtainCountDown = 1000000;
+		}
+	}
+}
+
+static int WinTest_Mission2(void)
+{
+	FILE * log = fopen("WINTEST.LOG", "w");
+	if (log == NULL) {
+		return(4);
+	}
+
+	int result = 3;				// default: frame cap reached without a result
+	int winFrame = -1;
+	int loseFrame = -1;
+	int isToWinFrame = -1;
+	bool teamFound = false;
+	bool teamGone = false;
+	int lastMembers = -1;
+	const int FRAME_CAP = 60000;
+
+	fprintf(log, "RA_WINTEST: mission 2 'Five to one' (SCG02EA.INI) convoy-win self-test\n");
+
+	/*
+	** Mirror Select_Game's per-scenario global reset (INIT.CPP:500-526), plus the
+	** Session.Type that Select_Game sets for a normal game (the win check in
+	** HouseClass::AI and the lose/win trigger paths all require GAME_NORMAL).
+	*/
+	GameActive = true;
+	DoList.Init();
+	OutList.Init();
+	Frame = 0;
+	Scen.MissionTimer = 0;
+	Scen.MissionTimer.Stop();
+	Scen.CDifficulty = DIFF_NORMAL;
+	Scen.Difficulty = DIFF_NORMAL;
+	PlayerWins = false;
+	PlayerLoses = false;
+	Session.ObiWan = false;
+	Session.Type = GAME_NORMAL;
+	Session.Play = false;
+	Session.Record = false;
+	Debug_Unshroud = false;
+	Map.Set_Cursor_Shape(0);
+	Map.PendingObjectPtr = 0;
+	Map.PendingObject = 0;
+	Map.PendingHouse = HOUSE_NONE;
+	Session.ProcessTicks = 0;
+	Session.ProcessFrames = 0;
+	Session.DesiredFrameRate = 30;
+	Keyboard->Clear();
+	Init_Random();
+
+	/*
+	** Load the scenario. Start_Scenario() would also play the briefing movies and
+	** possibly pop the Restate_Mission message box -- both block on user input in
+	** a headless run -- so Read_Scenario() is called directly instead.
+	*/
+	Scen.Set_Scenario_Name("SCG02EA.INI");
+	if (!Read_Scenario(Scen.ScenarioName)) {
+		fprintf(log, "FAIL: Read_Scenario(\"%s\") returned false\n", Scen.ScenarioName);
+		fclose(log);
+		return(4);
+	}
+	Options.Set();
+
+	fprintf(log, "scenario loaded: name=%s scenario=%d player=%s\n",
+		Scen.ScenarioName, Scen.Scenario,
+		(PlayerPtr != NULL) ? PlayerPtr->Name() : "(null)");
+	if (PlayerPtr == NULL) {
+		fclose(log);
+		return(4);
+	}
+
+	TeamTypeClass * trksType = TeamTypeClass::From_Name("trks");
+	if (trksType == NULL) {
+		fprintf(log, "FAIL: team type 'trks' not found\n");
+		fclose(log);
+		return(5);
+	}
+
+	/*
+	** The team OBJECT does not exist right after the scenario load: team types are
+	** loaded, but TeamClass instances are autocreated by the house AI -- HouseClass::AI
+	** calls Suggested_New_Team()/Create_One_Of() once the per-house TeamTime timer
+	** expires (HOUSE.CPP:1052-1060), initialized to Rule.TeamDelay (0.6) minutes
+	** (HOUSE.CPP:636). So don't require the team here; the loop below watches for it
+	** to appear and only then starts tracking it.
+	*/
+	TeamClass * trks = WinTest_FindTeam(trksType);
+	HouseClass * trksHouse = HouseClass::As_Pointer(trksType->House);
+	fprintf(log, "trks team type: house=%s IsSuicide=%d missions=%d; instance after load: %s\n",
+		(trksHouse != NULL) ? trksHouse->Name() : "?", trksType->IsSuicide ? 1 : 0,
+		trksType->MissionCount,
+		(trks != NULL) ? "present" : "not yet autocreated (house AI TeamTime timer)");
+	if (trks != NULL) {
+		fprintf(log, "trks team: members=%d Is_Leaving_Map=%d\n",
+			WinTest_CountMembers(trks), trks->Is_Leaving_Map() ? 1 : 0);
+	}
+
+	/*
+	** The LEAVES_MAP event is sprung from the LogicTriggers list when the team
+	** disbands (TEAM.CPP:551-558 / 686-694), so log what actually landed there.
+	*/
+	fprintf(log, "LogicTriggers: %d total:", LogicTriggers.Count());
+	for (int i = 0; i < LogicTriggers.Count(); i++) {
+		char const * name = LogicTriggers[i]->Class->Name();
+		if (name != NULL && name[0] != '\0') {
+			fprintf(log, " %s", name);
+		}
+	}
+	fprintf(log, "\n");
+
+	WinTest_Invulnerable(NULL, PlayerPtr);
+
+	fprintf(log, "running logic loop (cap %d frames)...\n", FRAME_CAP);
+	fflush(log);
+
+	for (int frame = 0; frame < FRAME_CAP; frame++) {
+		/*
+		** Same per-frame order as Main_Loop (CONQUER.CPP:2274-2311), minus the
+		** input/rendering parts. Logic.AI() drives the team AI (which moves the
+		** convoy and springs LEAVES_MAP on disband), the trigger checks and the
+		** house AI (which converts IsToWin into PlayerWins).
+		*/
+		Logic.AI();
+		Session.Messages.Manage();
+		Queue_AI();
+		Call_Back();
+		Frame++;
+
+		if ((frame % 60) == 0) {
+			/* Re-apply invulnerability; covers convoy members a trigger might add. */
+			TeamClass * t = WinTest_FindTeam(trksType);
+			if (t != NULL) {
+				WinTest_Invulnerable(t, PlayerPtr);
+			}
+		}
+
+		/*
+		** State tracking for the log. The team object deletes itself once empty
+		** (TEAM.CPP:560/695), so re-find it by type every frame instead of holding
+		** the pointer across the deletion.
+		*/
+		TeamClass * t = WinTest_FindTeam(trksType);
+		int members = -1;
+		int isLeaveMap = 0;
+		if (t != NULL) {
+			members = WinTest_CountMembers(t);
+			isLeaveMap = t->IsLeaveMap ? 1 : 0;
+			if (!teamFound) {
+				teamFound = true;
+				fprintf(log, "frame %6d: trks team autocreated by house AI: members=%d IsLeaveMap=%d\n",
+					frame, members, isLeaveMap);
+				WinTest_Invulnerable(t, PlayerPtr);
+			}
+		} else if (teamFound && !teamGone) {
+			teamGone = true;
+			fprintf(log, "frame %6d: trks team deleted (all members left the map?)\n", frame);
+		}
+
+		if (PlayerPtr->IsToWin && isToWinFrame < 0) {
+			isToWinFrame = frame;
+			fprintf(log, "frame %6d: player IsToWin set (TACTION_WIN -> Flag_To_Win)\n", frame);
+		}
+
+		if (members != lastMembers) {
+			fprintf(log, "frame %6d: trks members=%d IsLeaveMap=%d\n", frame, members, isLeaveMap);
+			lastMembers = members;
+		}
+		if ((frame % 1500) == 0) {
+			fprintf(log, "frame %6d: members=%d IsLeaveMap=%d IsToWin=%d PlayerWins=%d\n",
+				frame, members, isLeaveMap, PlayerPtr->IsToWin ? 1 : 0, PlayerWins ? 1 : 0);
+		}
+
+		if (PlayerWins) {
+			winFrame = frame;
+			break;
+		}
+		if (PlayerLoses) {
+			loseFrame = frame;
+			break;
+		}
+	}
+
+	fprintf(log, "\nfinal state: frame=%d PlayerWins=%d PlayerLoses=%d IsToWin=%d IsDefeated=%d teamFound=%d teamGone=%d\n",
+		Frame, PlayerWins ? 1 : 0, PlayerLoses ? 1 : 0, PlayerPtr->IsToWin ? 1 : 0,
+		PlayerPtr->IsDefeated ? 1 : 0, teamFound ? 1 : 0, teamGone ? 1 : 0);
+
+	if (winFrame >= 0) {
+		fprintf(log, "PASS: PlayerWins at frame %d -- mission 2 win chain verified "
+			"(convoy left map -> LEAVES_MAP -> WIN -> Flag_To_Win)\n", winFrame);
+		result = 0;
+	} else if (loseFrame >= 0) {
+		fprintf(log, "FAIL: PlayerLoses at frame %d\n", loseFrame);
+		result = 2;
+	} else {
+		fprintf(log, "FAIL: frame cap %d reached without PlayerWins/PlayerLoses "
+			"(last trks members=%d, teamGone=%d)\n", FRAME_CAP, lastMembers, teamGone ? 1 : 0);
+		result = 3;
+	}
+
+	fclose(log);
+	return(result);
+}
+
 /***********************************************************************************************
  * Main_Game -- Main game startup routine.                                                     *
  *                                                                                             *
@@ -222,6 +519,17 @@ void Main_Game(int argc, char * argv[])
 	if (!Init_Game(argc, argv)) {
 		return;
 	}
+
+#ifdef WIN32
+	/*
+	** Env-gated headless self-test (RA_WINTEST): drives the mission-2 convoy win
+	** chain without playing through it; logs to WINTEST.LOG and exits with a
+	** distinct code (0 = win chain verified). See WinTest_Mission2 above.
+	*/
+	if (getenv("RA_WINTEST")) {
+		exit(WinTest_Mission2());
+	}
+#endif
 
 	/*
 	**	Game processing loop:

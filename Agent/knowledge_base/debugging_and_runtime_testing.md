@@ -68,7 +68,23 @@ if (getenv("RA_WSATEST")) {            // TEMP-WSATEST: remove before committing
     return;
 }
 ```
-Then `$env:RA_WSATEST='MSAB.WSA'; .\scripts\runtest.ps1 debug` (run it over every sibling file, e.g. a loop over the six `MSA*/MSS*.WSA`). The log shows how far it got and cdb gives the stack. Because the data comes from the owner's own MIX files nothing is distributed. This reproduced the campaign-map crash in seconds and let two extra tracers (decode each frame twice - in place and from a separate copy - and diff them; log the LCW opcode stream near the end) pinpoint the one-byte buffer error ([x64_porting_pitfalls.md](x64_porting_pitfalls.md) #25). Always `grep -rn "TEMP-" CODE WIN32LIB` before committing. Good candidates next: `Play_Sample` of a handful of `.AUD` effects (sound-effects bug), `Load_Game`/`Save_Game`, scenario loading for missions 2+ (`Start_Scenario`).
+Then `$env:RA_WSATEST='MSAB.WSA'; .\scripts\runtest.ps1 debug` (run it over every sibling file, e.g. a loop over the six `MSA*/MSS*.WSA`). The log shows how far it got and cdb gives the stack. Because the data comes from the owner's own MIX files nothing is distributed. This reproduced the campaign-map crash in seconds and let two extra tracers (decode each frame twice - in place and from a separate copy - and diff them; log the LCW opcode stream near the end) pinpoint the one-byte buffer error ([x64_porting_pitfalls.md](x64_porting_pitfalls.md) #25). Always `grep -rn "TEMP-" CODE WIN32LIB` before committing. Good candidates next: `Play_Sample` of a handful of `.AUD` effects (sound-effects bug), `Load_Game`/`Save_Game`.
+
+## Permanent env-gated self-test: `RA_WINTEST` (mission-2 win chain)
+Unlike the temporary WSA test above, the mission-2 win self-test is **permanent** (committed, env-gated, inert unless the variable is set): `WinTest_Mission2()` in `CODE/CONQUER.CPP`, hooked into `Main_Game` right after `Init_Game`. With `RA_WINTEST` set it:
+1. loads `SCG02EA.INI` via `Read_Scenario` **directly** - deliberately bypassing `Start_Scenario`'s briefing movies and `Restate_Mission` message box, which would both block on user input in a headless run;
+2. makes the convoy (`trks`: 3x TRUK, house ENGLAND, IsSuicide, MOVE wp1->2->3->4->25) and every player (Greece) unit invulnerable via the engine's own `IronCurtainCountDown` mechanism (the field the Invulnerable team mission sets, `TEAM.CPP:2894`; while > 0 it fully blocks `Take_Damage`, `TECHNO.CPP:3807`) - so random Soviet AI attacks cannot end the run for reasons unrelated to the win chain;
+3. runs the game's own logic loop (`Logic.AI` + `Session.Messages.Manage` + `Queue_AI` + `Call_Back`, the `Main_Loop` order minus input/rendering, frame-capped at 60000) until `PlayerWins`;
+4. logs the full timeline (team member count, `IsLeaveMap`, `IsToWin`, `LogicTriggers` composition) to `WINTEST.LOG` in the working directory.
+
+Exit codes: **0 = win chain verified**, 2 = `PlayerLoses`, 3 = frame cap reached, 4 = scenario load failed, 5 = `trks` team *type* not found. Note the team *instance* does not exist at scenario load: the house AI autocreates it via `Suggested_New_Team()`/`Create_One_Of()` when the per-house `TeamTime` timer expires (`HOUSE.CPP:1052-1060`, `Rule.TeamDelay` = 0.6 min) - observed at logic frame ~22500 - so the test watches for it instead of requiring it up front. Run it with:
+```powershell
+$env:RA_WINTEST='1'; .\scripts\runtest.ps1 run -TimeoutSec 600
+Get-Content build\runtest\WINTEST.LOG
+```
+Note `runtest.ps1 run` prints "EXITED ... exit code 0x..." and then exits 1 itself - for this test a quick exit **is** the expected outcome; read the printed exit code and `WINTEST.LOG`. The D3D window still flashes up briefly (`Init_Game` renders the title page) - do not run it while the owner is playing. **First run 2026-12-12: PASS** - convoy autocreated frame 22500, trucks left the map one by one (frames 24430/24519/24569), team disband -> `IsToWin` frame 24570 -> `PlayerWins` frame 24595, `PlayerLoses=0`.
+
+What it proves end-to-end on x64 (the static trace is [../plans_wip/mission2_preaudit.md](../plans_wip/mission2_preaudit.md) point 4): convoy team movement -> off-radar exit (`UnitClass::Edge_Of_World_AI` -> `IsLeaveMap` + delete) -> team disband springs `TEVENT_LEAVES_MAP` from the `LogicTriggers` list (`TEAM.CPP:551-558`/`686-694`) -> `win` trigger (`TACTION_WIN`, data `-255` -> `HOUSE_GREECE` via the 1-byte `HousesType` alias) -> `Flag_To_Win` -> `PlayerWins`. Re-run it after any change to TEAM/UNIT/TACTION/TRIGGER/TEVENT/LOGIC code as a regression check.
 
 ## Getting a crash location *without* a debugger
 `Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error'} -MaxEvents 1` gives the faulting module + offset (`0xC0000005` = access violation). Useful to confirm a run crashed, useless for *where* - use `cdb`.
