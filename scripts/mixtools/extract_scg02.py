@@ -70,7 +70,7 @@ for i, (c, o, s) in enumerate(entries):
 print("named %d / %d entries" % (named, count))
 
 # ---- extract SCG01EA.INI and SCG02EA.INI ----
-for target in ("SCG01EA.INI", "SCG02EA.INI"):
+for target in ("SCG01EA.INI", "SCU01EA.INI"):
     c = crc(target.encode())
     hit = next(((i, e) for i, e in enumerate(entries) if (e[0] & 0xFFFFFFFF) == c), None)
     if not hit:

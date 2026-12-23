@@ -1025,6 +1025,22 @@ long VQA_Play(VQAHandle *vqa, long mode)
 		if (!drew_any) Sleep(4);							// pacing / waiting for the decoder
 	}
 
+	// Diagnostic (2026-12-12): log every non-ESC exit that stopped before the
+	// last declared frame -- "briefing never seen / no cursor after the opening
+	// movie" led here (SOVIET1: 5851 declared frames, playback ended after ~11 s).
+	// Appended to MOVIEPLAY.LOG so repeated plays all show up.
+	if (!p->stop_requested && (p->drawn < p->n_frames || p->failed)) {
+		FILE *mf = fopen("MOVIEPLAY.LOG", "a");
+		if (mf != NULL) {
+			fprintf(mf, "VQA_Play early end: drawn=%d/%d failed=%d drained_all=%d "
+				"audio_on=%d audio_finished=%d vid=%dx%d\n",
+				(int)p->drawn, (int)p->n_frames, p->failed ? 1 : 0,
+				p->drained_all ? 1 : 0, p->audio_on ? 1 : 0,
+				p->audio_finished ? 1 : 0, p->vid_w, p->vid_h);
+			fclose(mf);
+		}
+	}
+
 	Movie_StopAudio(p);
 	if (g_playing == p) g_playing = NULL;
 

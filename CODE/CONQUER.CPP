@@ -486,6 +486,392 @@ static int WinTest_Mission2(void)
 }
 
 /***************************************************************************
+ * ScenProbe_Run -- env-gated headless scenario probe.                     *
+ *                                                                         *
+ *   Triggered by the RA_SCENPROBE environment variable (value = scenario   *
+ *   INI name, e.g. "SCU01EA.INI"); called from Main_Game right after       *
+ *   Init_Game (same pattern as RA_WINTEST / RA_MOVIE_TEST). Loads the      *
+ *   scenario through Read_Scenario -- the same call Start_Scenario makes   *
+ *   first -- logs the scenario's key fields (campaign letter, theater,     *
+ *   player house, map dimensions, object count), then runs the Main_Loop   *
+ *   logic order for up to a frame cap and reports any immediate            *
+ *   PlayerWins/PlayerLoses.                                               *
+ *                                                                         *
+ *   Why: the owner reported (2026-12-12) that choosing the Soviet campaign *
+ *   from the main menu just returns to the main menu. The candidate failure*
+ *   points are (1) Read_Scenario fails -> Select_Game returns false -> the *
+ *   game exits to desktop (INIT.CPP:1486), or (2) the scenario loads but   *
+ *   the mission ends immediately -> Main_Loop returns true -> Select_Game  *
+ *   runs again -> main menu. This probe settles which one happens,         *
+ *   headlessly, without an owner play-through. It also doubles as the      *
+ *   bring-up probe for auditing other campaign missions (SCU / SCM).       *
+ *                                                                         *
+ *   Usage: .\scripts\runtest.ps1 run -SetEnv RA_SCENPROBE=SCU01EA.INI     *
+ *   Logs to SCENPROBE.LOG. Exit codes: 0 = loaded and ran to the cap       *
+ *   without an early win/loss, 2 = PlayerLoses, 3 = frame cap reached      *
+ *   without a result (inconclusive), 4 = setup/Read_Scenario failed.      *
+ ***************************************************************************/
+/* Count active objects of one kind and how many belong to `player`. */
+template <typename T>
+static int ScenProbe_Count(FILE * log, char const * what, TFixedIHeapClass<T> & heap,
+	HouseClass * player)
+{
+	int active = 0;
+	int owned = 0;
+	for (int i = 0; i < heap.Count(); i++) {
+		T * o = heap.Ptr(i);
+		if (!o->IsActive) {
+			continue;
+		}
+		active++;
+		if (o->House.Is_Valid() && player != NULL && o->House == player) {
+			owned++;
+		}
+	}
+	fprintf(log, "  %-10s active=%-5d player-owns=%d\n", what, active, owned);
+	return active;
+}
+
+static int ScenProbe_Run(char const * scenName)
+{
+	FILE * log = fopen("SCENPROBE.LOG", "w");
+	if (log == NULL) {
+		return 4;
+	}
+
+	fprintf(log, "RA_SCENPROBE: scenario probe: %s\n", scenName);
+
+	/*
+	** Mirror WinTest_Mission2's per-scenario global reset (the subset the logic
+	** loop needs); Read_Scenario expects a cleared system (SCENARIO.CPP:408).
+	*/
+	GameActive = true;
+	DoList.Init();
+	OutList.Init();
+	Frame = 0;
+	Scen.MissionTimer = 0;
+	Scen.MissionTimer.Stop();
+	Scen.CDifficulty = DIFF_NORMAL;
+	Scen.Difficulty = DIFF_NORMAL;
+	PlayerWins = false;
+	PlayerLoses = false;
+	Session.ObiWan = false;
+	Session.Type = GAME_NORMAL;
+	Session.Play = false;
+	Session.Record = false;
+	Debug_Unshroud = false;
+	Map.Set_Cursor_Shape(0);
+	Map.PendingObjectPtr = 0;
+	Map.PendingObject = 0;
+	Map.PendingHouse = HOUSE_NONE;
+	Session.ProcessTicks = 0;
+	Session.ProcessFrames = 0;
+	Session.DesiredFrameRate = 30;
+	Keyboard->Clear();
+	Init_Random();
+
+	/* Same load path as WinTest_Mission2: Set_Scenario_Name first (sets
+	** Scen.Scenario from the filename), then Read_Scenario. */
+	Scen.Set_Scenario_Name(scenName);
+	if (!Read_Scenario(Scen.ScenarioName)) {
+		fprintf(log, "FAIL: Read_Scenario(\"%s\") returned false.\n", scenName);
+		fprintf(log, "This is the Start_Scenario -> Read_Scenario path: Select_Game\n");
+		fprintf(log, "would return false and the game would exit to desktop (not to\n");
+		fprintf(log, "the main menu), so a false here does NOT match the owner report.\n");
+		fclose(log);
+		return 4;
+	}
+	Options.Set();
+
+	fprintf(log, "scenario loaded: %s\n", Scen.ScenarioName);
+	fprintf(log, "  Scenario=%d campaign='%c' Theater=%d LastTheater=%d\n",
+		Scen.Scenario, Scen.ScenarioName[2], (int)Scen.Theater, (int)LastTheater);
+	fprintf(log, "  PlayerPtr=%s house=%d Class valid=%d\n",
+		(PlayerPtr != NULL) ? PlayerPtr->Name() : "(null)",
+		(PlayerPtr != NULL && PlayerPtr->Class.Is_Valid()) ? (int)PlayerPtr->Class->House : -1,
+		(PlayerPtr != NULL && PlayerPtr->Class.Is_Valid()) ? 1 : 0);
+	fprintf(log, "  Map cells: origin=(%d,%d) size=%dx%d  Waypoint[HOME]=%d\n",
+		Map.MapCellX, Map.MapCellY, Map.MapCellWidth, Map.MapCellHeight,
+		Scen.Waypoint[WAYPT_HOME]);
+
+	/*
+	** Object census: a campaign mission must spawn its starting base/units from
+	** the map data. Zero units AND zero buildings means the mission loaded empty
+	** -- the strongest candidate for "mission does nothing -> back to menu".
+	*/
+	ScenProbe_Count(log, "units", Units, PlayerPtr);
+	ScenProbe_Count(log, "infantry", Infantry, PlayerPtr);
+	ScenProbe_Count(log, "buildings", Buildings, PlayerPtr);
+	ScenProbe_Count(log, "vessels", Vessels, PlayerPtr);
+	ScenProbe_Count(log, "aircraft", Aircraft, PlayerPtr);
+	fprintf(log, "  teams=%d  LogicTriggers=%d  MapTriggers=%d\n",
+		Teams.Count(), LogicTriggers.Count(), MapTriggers.Count());
+	fflush(log);
+
+	/*
+	** Run the Main_Loop logic order (same per-frame order as WinTest_Mission2,
+	** minus input/rendering) and watch for an immediate win/loss. An early
+	** PlayerLoses here is the "mission ends instantly -> back to Select_Game ->
+	** main menu" signature from the owner report.
+	*/
+	const int FRAME_CAP = 3600;		// 2 minutes at 30 fps; ample for an instant end
+	int winFrame = -1;
+	int loseFrame = -1;
+	int inactiveFrame = -1;
+	int restartFrame = -1;
+	fprintf(log, "running logic loop (cap %d frames)...\n", FRAME_CAP);
+	fprintf(log, "  GameActive at loop start = %d\n", GameActive ? 1 : 0);
+	fflush(log);
+
+	/*
+	** Main_Loop returns true (= "back to Select_Game -> main menu") on ANY of
+	** these four conditions, so watch all of them -- not just win/lose. An
+	** early !GameActive (e.g. Execute_DoList failure, QUEUE.CPP:435) or
+	** PlayerRestarts would end the session without setting PlayerWins/loses.
+	*/
+	if (!GameActive) {
+		inactiveFrame = 0;
+	}
+	for (int frame = 0; frame < FRAME_CAP && inactiveFrame < 0; frame++) {
+		Logic.AI();
+		Session.Messages.Manage();
+		Queue_AI();
+		Call_Back();
+		Frame++;
+
+		if ((frame % 300) == 0) {
+			fprintf(log, "frame %6d: GameActive=%d PlayerWins=%d PlayerLoses=%d IsToWin=%d IsDefeated=%d events=%d\n",
+				frame, GameActive ? 1 : 0, PlayerWins ? 1 : 0, PlayerLoses ? 1 : 0,
+				(PlayerPtr != NULL) ? (PlayerPtr->IsToWin ? 1 : 0) : -1,
+				(PlayerPtr != NULL) ? (PlayerPtr->IsDefeated ? 1 : 0) : -1,
+				DoList.Count);
+		}
+
+		if (PlayerWins) {
+			winFrame = frame;
+			break;
+		}
+		if (PlayerLoses) {
+			loseFrame = frame;
+			break;
+		}
+		if (PlayerRestarts) {
+			restartFrame = frame;
+			break;
+		}
+		if (!GameActive) {
+			inactiveFrame = frame + 1;
+			break;
+		}
+	}
+
+	if (winFrame >= 0) {
+		fprintf(log, "NOTE: PlayerWins at frame %d (win trigger fired early?)\n", winFrame);
+		fclose(log);
+		return 3;
+	}
+	if (loseFrame >= 0) {
+		fprintf(log, "FAIL: PlayerLoses at frame %d -- if this is an early frame, it\n", loseFrame);
+		fprintf(log, "explains the owner report: the mission ends instantly, Main_Loop\n");
+		fprintf(log, "returns true, and Select_Game runs again -> main menu.\n");
+		fclose(log);
+		return 2;
+	}
+	if (restartFrame >= 0) {
+		fprintf(log, "FAIL: PlayerRestarts at frame %d -- Main_Loop returns true here\n", restartFrame);
+		fprintf(log, "(Do_Restart path), which is the 'back to main menu' signature.\n");
+		fclose(log);
+		return 2;
+	}
+	if (inactiveFrame >= 0) {
+		fprintf(log, "FAIL: GameActive went false at frame %d without PlayerWins/loses.\n", inactiveFrame);
+		fprintf(log, "This is the 'back to main menu' signature: Main_Loop's top-of-frame\n");
+		fprintf(log, "'if (!GameActive) return' fires, the session ends, Select_Game runs\n");
+		fprintf(log, "again -> main menu. Suspects: Execute_DoList failure (QUEUE.CPP:435),\n");
+		fprintf(log, "Stop_Game (QUEUE.CPP:2346), or an EXIT event (EVENT.CPP:850).\n");
+		fclose(log);
+		return 2;
+	}
+	fprintf(log, "ran %d frames with GameActive staying true and no win/lose/restart:\n", FRAME_CAP);
+	fprintf(log, "the scenario loads and its logic runs headlessly -- an instant-end bug\n");
+	fprintf(log, "in the LOGIC is ruled out; look at the interactive/render path instead.\n");
+	fclose(log);
+	return 3;
+}
+
+/***************************************************************************
+ * MainLoopProbe_Run -- env-gated probe that runs the REAL Main_Loop.      *
+ *                                                                         *
+ *   Triggered by RA_MAINLOOP=<SCENARIO.INI>; called from Main_Game right  *
+ *   after Init_Game. Unlike ScenProbe_Run (a logic-order subset), this    *
+ *   drives the actual Main_Loop() -- with Map.Input/Render, focus handling *
+ *   and frame pacing -- after the real Start_Scenario load, which is the  *
+ *   exact code path that produces the owner-reported "Soviet campaign goes *
+ *   back to the main menu" (Main_Loop returning true -> Select_Game runs   *
+ *   again). briefing=false skips the intro/brief/action movies and the    *
+ *   Restate_Mission fallback so the probe does not block headlessly on a  *
+ *   movie or an OK-click; those paths are covered by RA_MOVIE_TEST.       *
+ *                                                                         *
+ *   Usage: .\scripts\runtest.ps1 run -SetEnv RA_MAINLOOP=SCU01EA.INI      *
+ *   Append ":brief" (RA_MAINLOOP=SCU01EA.INI:brief) to run Start_Scenario *
+ *   with briefing=true as well -- the intro/brief/action movie +           *
+ *   Restate_Mission slice. The gate inputs are logged BEFORE the call so  *
+ *   the log survives a block in BGMessageBox (which waits for an OK click *
+ *   that never comes headlessly; a runtest timeout is then the answer).   *
+ *   Logs to MAINLOOP.LOG. Exit codes: 0/3 = ran to the cap without an     *
+ *   end, 2 = Main_Loop returned true (REPRODUCED), 4 = setup failed.      *
+ ***************************************************************************/
+static int MainLoopProbe_Run(char const * scenNameArg)
+{
+	/* Optional ":brief" suffix -> Start_Scenario(briefing=true). */
+	bool briefing = false;
+	char scenName[_MAX_PATH + 1];
+	strncpy(scenName, scenNameArg, _MAX_PATH);
+	scenName[_MAX_PATH] = '\0';
+	char * suffix = strrchr(scenName, ':');
+	if (suffix != NULL && stricmp(suffix + 1, "brief") == 0) {
+		*suffix = '\0';
+		briefing = true;
+	}
+
+	FILE * log = fopen("MAINLOOP.LOG", "w");
+	if (log == NULL) {
+		return 4;
+	}
+	fprintf(log, "RA_MAINLOOP: real Main_Loop probe: %s (briefing=%d)\n", scenName, briefing ? 1 : 0);
+
+	/* Simulate a focused window: VQ_Call_Back (and the score path) spin in
+	   `while (!GameInFocus)` until WM_FOCUS arrives, which a headless
+	   Start-Process window may never receive -- that would hang movie
+	   playback, not the game itself. The owner's window always has focus. */
+	GameInFocus = true;
+
+	/* Same per-scenario global reset as Select_Game / ScenProbe_Run. */
+	GameActive = true;
+	DoList.Init();
+	OutList.Init();
+	Frame = 0;
+	Scen.MissionTimer = 0;
+	Scen.MissionTimer.Stop();
+	Scen.CDifficulty = DIFF_NORMAL;
+	Scen.Difficulty = DIFF_NORMAL;
+	PlayerWins = false;
+	PlayerLoses = false;
+	PlayerRestarts = false;
+	Session.ObiWan = false;
+	Session.Type = GAME_NORMAL;
+	Session.Play = false;
+	Session.Record = false;
+	Debug_Unshroud = false;
+	Session.ProcessTicks = 0;
+	Session.ProcessFrames = 0;
+	Session.DesiredFrameRate = 30;
+	Keyboard->Clear();
+	Init_Random();
+
+	/* The real load path: Set_Scenario_Name + Start_Scenario. */
+	Scen.Set_Scenario_Name(scenName);
+
+	if (briefing) {
+		/* Manual briefing slice, with per-movie timing. The inputs are only valid
+		   AFTER Read_Scenario (which Start_Scenario itself calls first).
+		   BGMessageBox (Restate) is NOT run headlessly -- it waits for an OK click
+		   that never arrives; the gate decision is logged instead. */
+		if (!Read_Scenario(Scen.ScenarioName)) {
+			fprintf(log, "FAIL: Read_Scenario returned false.\n");
+			fclose(log);
+			return 4;
+		}
+		VQType intro = Scen.IntroMovie;
+		VQType brief = Scen.BriefMovie;
+		VQType action = Scen.ActionMovie;
+		fprintf(log, "briefing inputs: IntroMovie=%s BriefMovie=%s ActionMovie=%s\n",
+			(intro != VQ_NONE) ? VQName[intro] : "(none)",
+			(brief != VQ_NONE) ? VQName[brief] : "(none)",
+			(action != VQ_NONE) ? VQName[action] : "(none)");
+		char vqa[32];
+		vqa[0] = '\0';
+		if (brief != VQ_NONE) {
+			sprintf(vqa, "%s.VQA", VQName[brief]);
+			char rav[_MAX_PATH + 1];
+			_makepath(rav, NULL, "movies", VQName[brief], ".RAV");
+			fprintf(log, "  Brief .VQA available=%d  .RAV available=%d\n",
+				CCFileClass(vqa).Is_Available() ? 1 : 0,
+				CCFileClass(rav).Is_Available() ? 1 : 0);
+		}
+		bool restates = (Session.Type == GAME_NORMAL
+			&& (brief == VQ_NONE || !CCFileClass(vqa).Is_Available()));
+		fprintf(log, "  Restate gate fires: %d (Session.Type=%d)\n",
+			restates ? 1 : 0, (int)Session.Type);
+		fprintf(log, "  BriefingText len=%d\n", (int)strlen(Scen.BriefingText));
+		if (restates) {
+			fprintf(log, "  NOTE: would block in Restate_Mission -> BGMessageBox (OK click);\n");
+			fprintf(log, "  headless it is skipped here -- that block is NOT the owner bug.\n");
+		}
+		/* The real Start_Scenario(briefing=true) below plays the movies and does
+		   the Hide/Show mouse wrappers; we measure the mouse state around it. */
+	}
+
+	/* Simulate the main menu having shown the cursor (WWMouseClass starts with
+	   State=1 = hidden; the menu's Show_Mouse drives it to 0 before any click).
+	   Owner report (2026-12-12): "no cursor after the opening animation" -- so
+	   log the state before and after the real Start_Scenario(briefing=true). */
+	Show_Mouse();
+	fprintf(log, "mouse state before Start_Scenario: %d (0=visible)\n", Get_Mouse_State());
+	fflush(log);
+
+	if (!Start_Scenario(Scen.ScenarioName, briefing)) {
+		fprintf(log, "FAIL: Start_Scenario(\"%s\", briefing=%d) returned false (would\n", scenName, briefing ? 1 : 0);
+		fprintf(log, "exit to desktop, not to the menu -- does NOT match the owner report).\n");
+		fclose(log);
+		return 4;
+	}
+	fprintf(log, "Start_Scenario OK (briefing=%d). scenario=%s player=%s house=%d\n",
+		briefing ? 1 : 0,
+		Scen.ScenarioName,
+		(PlayerPtr != NULL) ? PlayerPtr->Name() : "(null)",
+		(PlayerPtr != NULL && PlayerPtr->Class.Is_Valid()) ? (int)PlayerPtr->Class->House : -1);
+	/* Owner report (2026-12-12): "no cursor after the opening animation".
+	   Get_Mouse_State() is the WWMouseClass State counter: 0 = visible, >0 =
+	   hidden N times. Log it right after the load and every 60 frames. */
+	fprintf(log, "mouse state after Start_Scenario: %d (0=visible)\n", Get_Mouse_State());
+	fflush(log);
+	fprintf(log, "running REAL Main_Loop (input/render/focus/pacing)...\n");
+	fflush(log);
+
+	const int FRAME_CAP = 900;		// ample for an instant end; paced by Sync_Delay
+	int endFrame = -1;
+	for (int frame = 0; frame < FRAME_CAP; frame++) {
+		bool end = Main_Loop();
+		if ((frame % 60) == 0) {
+			fprintf(log, "frame %4d: Main_Loop=%d GameActive=%d Wins=%d Loses=%d Restarts=%d mouse=%d\n",
+				frame, end ? 1 : 0, GameActive ? 1 : 0, PlayerWins ? 1 : 0,
+				PlayerLoses ? 1 : 0, PlayerRestarts ? 1 : 0, Get_Mouse_State());
+			fflush(log);
+		}
+		if (end) {
+			endFrame = frame;
+			break;
+		}
+	}
+
+	if (endFrame >= 0) {
+		fprintf(log, "REPRODUCED: Main_Loop returned TRUE at frame %d -- this is the\n", endFrame);
+		fprintf(log, "'back to Select_Game -> main menu' signature from the owner report.\n");
+		fprintf(log, "  GameActive=%d PlayerWins=%d PlayerLoses=%d PlayerRestarts=%d\n",
+			GameActive ? 1 : 0, PlayerWins ? 1 : 0, PlayerLoses ? 1 : 0, PlayerRestarts ? 1 : 0);
+		fclose(log);
+		return 2;
+	}
+	fprintf(log, "ran %d frames of the real Main_Loop without it returning true:\n", FRAME_CAP);
+	fprintf(log, "no instant end on the interactive path either; the bug must be in the\n");
+	fprintf(log, "briefing-movie / Restate_Mission slice of Start_Scenario (briefing=true)\n");
+	fprintf(log, "or earlier in Select_Game.\n");
+	fclose(log);
+	return 3;
+}
+
+/***************************************************************************
  * MixProbe_Run -- env-gated headless diagnostic for movie reachability.  *
  *                                                                         *
  *   Triggered by the RA_MIXPROBE environment variable; called from        *
@@ -629,6 +1015,34 @@ void Main_Game(int argc, char * argv[])
 	*/
 	if (getenv("RA_SCORETEST")) {
 		exit(Score.ScoreTest_Run());
+	}
+
+	/*
+	** Env-gated scenario probe (RA_SCENPROBE=<SCENARIO.INI>): headless
+	** Read_Scenario + logic-loop probe for campaign bring-up (owner report
+	** 2026-12-12: the Soviet campaign returns to the main menu). Logs to
+	** SCENPROBE.LOG; exit 0 = clean run, 2 = PlayerLoses, 3 = inconclusive,
+	** 4 = Read_Scenario failed. See ScenProbe_Run above.
+	*/
+	{
+		char const *scenProbe = getenv("RA_SCENPROBE");
+		if (scenProbe != NULL && scenProbe[0] != '\0') {
+			exit(ScenProbe_Run(scenProbe));
+		}
+	}
+
+	/*
+	** Env-gated real-Main_Loop probe (RA_MAINLOOP=<SCENARIO.INI>): drives the
+	** actual Main_Loop (input/render/focus/pacing) after the real Start_Scenario
+	** load, to reproduce the owner-reported "Soviet campaign -> main menu"
+	** (Main_Loop returning true). Logs to MAINLOOP.LOG; exit 2 = reproduced.
+	** See MainLoopProbe_Run above.
+	*/
+	{
+		char const *mainLoopProbe = getenv("RA_MAINLOOP");
+		if (mainLoopProbe != NULL && mainLoopProbe[0] != '\0') {
+			exit(MainLoopProbe_Run(mainLoopProbe));
+		}
 	}
 #endif
 
